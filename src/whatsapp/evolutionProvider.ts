@@ -39,7 +39,7 @@ export interface WhatsAppProvider {
   getQRCode(businessId: string): Promise<string | null>;
   getPairingCode(businessId: string, phoneNumber: string): Promise<string>;
   getStatus(businessId: string): Promise<{ connected: boolean }>;
-  sendText(businessId: string, to: string, text: string): Promise<void>;
+  sendText(businessId: string, to: string, text: string, opts?: { force?: boolean }): Promise<void>;
   sendImage(businessId: string, to: string, imageUrl: string, caption?: string): Promise<void>;
   sendVideo(businessId: string, to: string, videoUrl: string, caption?: string): Promise<void>;
   sendDocument(businessId: string, to: string, documentUrl: string, fileName: string): Promise<void>;
@@ -64,10 +64,12 @@ export function instanceNameFor(businessId: string): string {
 const EVO_MAX_RETRIES = 2;
 const EVO_RETRY_DELAY_MS = 2_500;
 
-async function evoFetch(path: string, options: RequestInit = {}, attempt = 0): Promise<unknown> {
-  // Kill-switch: never send a WhatsApp message to anyone while LIVE_REPLIES is off.
-  // Only /message/* calls are blocked; webhook/instance/status calls still run.
-  if (!LIVE_REPLIES && path.startsWith('/message/')) {
+async function evoFetch(path: string, options: RequestInit = {}, attempt = 0, force = false): Promise<unknown> {
+  // Kill-switch: never send a WhatsApp message while LIVE_REPLIES is off, UNLESS
+  // force is set. The closer agent passes force after its own whitelist/CLOSER_LIVE
+  // check, so it can reply to test phones while the old scripted flow (which never
+  // forces) stays fully blocked. Only /message/* calls are gated.
+  if (!LIVE_REPLIES && !force && path.startsWith('/message/')) {
     console.log('[evolution] LIVE_REPLIES off — skipped', path);
     return {};
   }
@@ -87,7 +89,7 @@ async function evoFetch(path: string, options: RequestInit = {}, attempt = 0): P
     if (attempt < EVO_MAX_RETRIES) {
       console.warn(`[evolution] ${options.method ?? 'GET'} ${path} network error (try ${attempt + 1}/${EVO_MAX_RETRIES + 1}) — retrying in ${EVO_RETRY_DELAY_MS}ms`);
       await new Promise(r => setTimeout(r, EVO_RETRY_DELAY_MS));
-      return evoFetch(path, options, attempt + 1);
+      return evoFetch(path, options, attempt + 1, force);
     }
     throw err;
   }
@@ -99,7 +101,7 @@ async function evoFetch(path: string, options: RequestInit = {}, attempt = 0): P
     if (res.status >= 500 && attempt < EVO_MAX_RETRIES) {
       console.warn(`[evolution] ${options.method ?? 'GET'} ${path} → ${res.status} (try ${attempt + 1}/${EVO_MAX_RETRIES + 1}) — retrying in ${EVO_RETRY_DELAY_MS}ms`);
       await new Promise(r => setTimeout(r, EVO_RETRY_DELAY_MS));
-      return evoFetch(path, options, attempt + 1);
+      return evoFetch(path, options, attempt + 1, force);
     }
     console.error(`[evolution] ${options.method ?? 'GET'} ${path} → ${res.status}: ${text}`);
     throw new Error(`Evolution API error ${res.status}: ${text}`);
@@ -228,12 +230,12 @@ export const evolutionProvider: WhatsAppProvider = {
     }
   },
 
-  async sendText(businessId, to, text) {
+  async sendText(businessId, to, text, opts) {
     const name = instanceNameFor(businessId);
     await evoFetch(`/message/sendText/${name}`, {
       method: 'POST',
       body: JSON.stringify({ number: to, text }),
-    });
+    }, 0, opts?.force === true);
   },
 
   async sendImage(businessId, to, imageUrl, caption) {

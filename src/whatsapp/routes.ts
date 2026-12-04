@@ -5,6 +5,7 @@ import { prisma } from '../lib/prisma.js';
 import { supabaseAdmin } from '../lib/supabase.js';
 import { evolutionProvider, instanceNameFor } from './evolutionProvider.js';
 import { stripForMatch } from '../utils/triggerMatch.js';
+import { generateCloserReply } from '../services/closerAgent.js';
 
 // ── Image upload config ───────────────────────────────────────────────────────
 
@@ -367,6 +368,54 @@ async function handleAutomationFirstContact(
   }, delay);
 }
 
+// ── Closer agent integration ──────────────────────────────────────────────────
+
+function isCloserBusiness(businessId: string): boolean {
+  const ids = (process.env.CLOSER_BUSINESS_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+  return ids.includes(businessId);
+}
+
+// During testing, the closer only replies to whitelisted phones. Set CLOSER_LIVE=true
+// to reply to everyone. Numbers are compared digits-only with a suffix match so
+// "0612..." and "212612..." are treated as the same person.
+function closerReplyAllowed(phone: string): boolean {
+  if (process.env.CLOSER_LIVE === 'true') return true;
+  const p = phone.replace(/\D/g, '');
+  const wl = (process.env.CLOSER_TEST_PHONES || '').split(',').map(s => s.replace(/\D/g, '')).filter(Boolean);
+  return wl.some(w => p.endsWith(w) || w.endsWith(p));
+}
+
+// Handles one inbound message for a closer-mode business: generates the reply and
+// (if allowed) sends it with a short human-feel delay. Fire-and-forget; never throws.
+function handleCloserInbound(
+  businessId: string,
+  instanceName: string,
+  senderPhone: string,
+  incomingText: string,
+): void {
+  if (!incomingText?.trim()) return;               // ignore non-text (image/audio) for now
+  if (!closerReplyAllowed(senderPhone)) {
+    console.log(`[closer] ${senderPhone} not whitelisted & CLOSER_LIVE off — skipping`);
+    return;
+  }
+
+  const preDelay = 3_000 + Math.floor(Math.random() * 5_000); // 3–8 s human-feel delay
+  setTimeout(() => {
+    (async () => {
+      try {
+        await sendTypingPresence(instanceName, senderPhone, 4000);
+        const result = await generateCloserReply(businessId, senderPhone, incomingText);
+        if (result.reply) {
+          await evolutionProvider.sendText(businessId, senderPhone, result.reply, { force: true });
+          console.log(`[closer] replied to ${senderPhone} — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
+        }
+      } catch (err) {
+        console.error(`[closer] error for ${senderPhone}:`, err);
+      }
+    })();
+  }, preDelay);
+}
+
 async function processWebhook(instanceName: string, payload: Record<string, unknown>): Promise<void> {
   // Log every incoming webhook so we can see format + event name in Railway
   console.log('[webhook-raw]', JSON.stringify({
@@ -439,6 +488,16 @@ async function processWebhook(instanceName: string, payload: Record<string, unkn
       (ephemeralInner.conversation as string | undefined) ||
       (imageMsg.caption as string | undefined) ||
       '';
+
+    // ── Closer agent (conversational) ─────────────────────────────────────
+    // For businesses in CLOSER_BUSINESS_IDS the conversational closer handles
+    // EVERY inbound message; the scripted flow below is skipped. Sending is gated
+    // to CLOSER_TEST_PHONES unless CLOSER_LIVE=true, so real customers get nothing
+    // until go-live.
+    if (isCloserBusiness(business.id)) {
+      handleCloserInbound(business.id, instanceName, senderPhone, incomingText);
+      return;
+    }
 
     const rawText = incomingText.toLowerCase();
 
