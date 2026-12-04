@@ -4,7 +4,12 @@ const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || 'v18.0';
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN;
 const TEMPLATE_NAME = process.env.WHATSAPP_TEMPLATE_NAME || 'nouvelle_commande';
 
+// Global kill-switch — same flag as evolutionProvider. While LIVE_REPLIES !== 'true',
+// no owner WhatsApp message is sent either. Flip LIVE_REPLIES=true on Railway to go live.
+const LIVE_REPLIES = process.env.LIVE_REPLIES === 'true';
+
 export async function notifyOwner(business: Business, order: Order): Promise<void> {
+  if (!LIVE_REPLIES) { console.log('[whatsapp] LIVE_REPLIES off — skipped notifyOwner'); return; }
   if (!business.ownerNotifyPhone || !business.whatsappPhoneNumberId) {
     console.log('No owner phone or phone number ID configured, skipping notification');
     return;
@@ -58,6 +63,7 @@ export async function notifyOwner(business: Business, order: Order): Promise<voi
 }
 
 export async function sendTextToOwner(business: Business, text: string): Promise<void> {
+  if (!LIVE_REPLIES) { console.log('[whatsapp] LIVE_REPLIES off — skipped sendTextToOwner'); return; }
   if (!business.ownerNotifyPhone || !business.whatsappPhoneNumberId) {
     console.log('[whatsapp] sendTextToOwner skipped — no owner phone or phone number ID');
     return;

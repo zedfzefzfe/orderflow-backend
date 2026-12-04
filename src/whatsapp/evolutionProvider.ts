@@ -8,6 +8,12 @@ const EVOLUTION_BASE_URL = RAW.startsWith('http://') || RAW.startsWith('https://
   : `https://${RAW.replace(/\/$/, '')}`;
 const EVOLUTION_KEY = process.env.EVOLUTION_API_KEY;
 
+// Global kill-switch. While LIVE_REPLIES !== 'true', no outbound WhatsApp MESSAGE
+// is actually sent to anyone (webhook/instance/status calls still work). Lets the
+// backend run safely without messaging real customers until the new agent is
+// built and approved. Flip LIVE_REPLIES=true on Railway to go live.
+const LIVE_REPLIES = process.env.LIVE_REPLIES === 'true';
+
 if (!RAW || !EVOLUTION_KEY) {
   const missing = [
     !RAW && 'EVOLUTION_API_URL',
@@ -59,6 +65,12 @@ const EVO_MAX_RETRIES = 2;
 const EVO_RETRY_DELAY_MS = 2_500;
 
 async function evoFetch(path: string, options: RequestInit = {}, attempt = 0): Promise<unknown> {
+  // Kill-switch: never send a WhatsApp message to anyone while LIVE_REPLIES is off.
+  // Only /message/* calls are blocked; webhook/instance/status calls still run.
+  if (!LIVE_REPLIES && path.startsWith('/message/')) {
+    console.log('[evolution] LIVE_REPLIES off — skipped', path);
+    return {};
+  }
   const url = `${EVOLUTION_BASE_URL}${path}`;
 
   let res: Response;
