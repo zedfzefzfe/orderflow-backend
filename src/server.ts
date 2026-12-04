@@ -20,6 +20,7 @@ import automationRoutes from './routes/automations.js';
 import whatsappRoutes from './whatsapp/routes.js';
 import authRoutes from './routes/auth.js';
 import publicRoutes from './routes/public.js';
+import closerRoutes from './routes/closer.js';
 import { sendAllWeeklyReports } from './services/weeklyReport.js';
 import { prisma } from './lib/prisma.js';
 import './cron/deliveryReminders.js';
@@ -59,6 +60,7 @@ app.use('/api/customers', customerRoutes);
 app.use('/api/automations', automationRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/public', publicRoutes);
+app.use('/api/closer', closerRoutes);
 
 // 404 handler
 app.use((_req, res) => {
