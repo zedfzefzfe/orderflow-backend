@@ -45,6 +45,8 @@ export interface WhatsAppProvider {
   sendDocument(businessId: string, to: string, documentUrl: string, fileName: string): Promise<void>;
   /** Sends as a WhatsApp voice note (the waveform bubble), not a file attachment. */
   sendAudio(businessId: string, to: string, audioUrl: string): Promise<void>;
+  /** Fetch the decrypted base64 of an inbound media message (voice note, image…). */
+  getMediaBase64(businessId: string, messageKey: Record<string, unknown>): Promise<{ base64: string; mimetype: string } | null>;
   /** Register or update the Evolution webhook for an already-known instanceName. */
   setWebhook(instanceName: string, webhookUrl: string): Promise<void>;
   /** Try multiple paths to register the webhook, logging which one succeeds. */
@@ -130,6 +132,26 @@ function webhookBody(webhookUrl: string): string {
 // ── Evolution v2 implementation ───────────────────────────────────────────────
 
 export const evolutionProvider: WhatsAppProvider = {
+  // Fetch the decrypted bytes of an inbound media message (e.g. a voice note)
+  // from Evolution, as base64. Not a /message/* call, so the kill-switch never
+  // blocks it. Returns null if nothing usable came back.
+  async getMediaBase64(businessId, messageKey) {
+    const instance = instanceNameFor(businessId);
+    try {
+      const data = await evoFetch(`/chat/getBase64FromMediaMessage/${instance}`, {
+        method: 'POST',
+        body: JSON.stringify({ message: { key: messageKey }, convertToMp4: false }),
+      }) as Record<string, unknown> | undefined;
+      if (!data) return null;
+      const base64 = (data.base64 as string) || '';
+      const mimetype = (data.mimetype as string) || (data.mediaType as string) || 'audio/ogg';
+      return base64 ? { base64, mimetype } : null;
+    } catch (err) {
+      console.error('[evolution] getMediaBase64 error:', err);
+      return null;
+    }
+  },
+
   async createInstance(businessId) {
     const name = instanceNameFor(businessId);
 

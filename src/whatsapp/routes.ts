@@ -6,6 +6,7 @@ import { supabaseAdmin } from '../lib/supabase.js';
 import { evolutionProvider, instanceNameFor } from './evolutionProvider.js';
 import { stripForMatch } from '../utils/triggerMatch.js';
 import { generateCloserReply } from '../services/closerAgent.js';
+import { transcribeAudioBase64 } from '../services/transcription.js';
 
 // ── Image upload config ───────────────────────────────────────────────────────
 
@@ -387,13 +388,16 @@ function closerReplyAllowed(phone: string): boolean {
 
 // Handles one inbound message for a closer-mode business: generates the reply and
 // (if allowed) sends it with a short human-feel delay. Fire-and-forget; never throws.
+// A voice note (audio) is transcribed first (Groq Whisper, darija-aware) and the
+// transcript is treated as the client's message.
 function handleCloserInbound(
   businessId: string,
   instanceName: string,
   senderPhone: string,
   incomingText: string,
+  audio?: { key: Record<string, unknown>; mimetype?: string },
 ): void {
-  if (!incomingText?.trim()) return;               // ignore non-text (image/audio) for now
+  if (!incomingText?.trim() && !audio) return;     // nothing we can act on (image / sticker / etc.)
   if (!closerReplyAllowed(senderPhone)) {
     console.log(`[closer] ${senderPhone} not whitelisted & CLOSER_LIVE off — skipping`);
     return;
@@ -403,8 +407,35 @@ function handleCloserInbound(
   setTimeout(() => {
     (async () => {
       try {
+        let text = incomingText?.trim() || '';
+
+        // Voice note → transcribe it and use the transcript as the message.
+        if (!text && audio) {
+          const media = await evolutionProvider.getMediaBase64(businessId, audio.key);
+          if (media?.base64) {
+            const transcript = (await transcribeAudioBase64(media.base64, media.mimetype || audio.mimetype)).trim();
+            if (transcript && !transcript.startsWith('[Audio')) {
+              text = transcript;
+              console.log(`[closer] transcribed voice note from ${senderPhone}: "${text.slice(0, 80)}"`);
+            } else {
+              console.warn(`[closer] voice note from ${senderPhone} not transcribable (${transcript})`);
+            }
+          }
+          // Transcription unavailable/failed → ask them to type, better than silence.
+          if (!text) {
+            await evolutionProvider.sendText(
+              businessId, senderPhone,
+              "Désolé, je n'ai pas bien capté ton vocal 🙏 tu peux me le réécrire en message stp ?",
+              { force: true },
+            );
+            return;
+          }
+        }
+
+        if (!text) return;
+
         await sendTypingPresence(instanceName, senderPhone, 4000);
-        const result = await generateCloserReply(businessId, senderPhone, incomingText);
+        const result = await generateCloserReply(businessId, senderPhone, text);
         if (result.reply) {
           await evolutionProvider.sendText(businessId, senderPhone, result.reply, { force: true });
           console.log(`[closer] replied to ${senderPhone} — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
@@ -495,7 +526,12 @@ async function processWebhook(instanceName: string, payload: Record<string, unkn
     // to CLOSER_TEST_PHONES unless CLOSER_LIVE=true, so real customers get nothing
     // until go-live.
     if (isCloserBusiness(business.id)) {
-      handleCloserInbound(business.id, instanceName, senderPhone, incomingText);
+      const audioMsg = (message.audioMessage as Record<string, unknown> | undefined)
+        ?? (ephemeralInner.audioMessage as Record<string, unknown> | undefined);
+      const audio = audioMsg
+        ? { key, mimetype: audioMsg.mimetype as string | undefined }
+        : undefined;
+      handleCloserInbound(business.id, instanceName, senderPhone, incomingText, audio);
       return;
     }
 

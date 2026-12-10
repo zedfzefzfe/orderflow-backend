@@ -20,12 +20,8 @@ function mimeToExt(mimeType: string): string {
   return 'ogg'; // WhatsApp voice notes are almost always Opus/OGG
 }
 
-/**
- * Download an audio file from `audioUrl` (optionally with a Bearer token)
- * and transcribe it with Groq Whisper. Returns the transcribed text, or a
- * fallback placeholder string when transcription is unavailable / fails.
- */
-export async function transcribeAudio(audioUrl: string, bearerToken?: string): Promise<string> {
+// Core: transcribe an in-memory audio buffer with Groq Whisper (darija-aware).
+async function transcribeBuffer(buffer: Buffer, rawMime: string): Promise<string> {
   const groq = getGroqClient();
   if (!groq) {
     console.warn('[GROQ] No GROQ_API_KEY configured — returning placeholder');
@@ -33,25 +29,12 @@ export async function transcribeAudio(audioUrl: string, bearerToken?: string): P
   }
 
   try {
-    console.log('[GROQ] Downloading audio from:', audioUrl);
-
-    const headers: Record<string, string> = {};
-    if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
-
-    const response = await fetch(audioUrl, { headers });
-    if (!response.ok) {
-      throw new Error(`Audio download failed: ${response.status} ${response.statusText}`);
-    }
-
     // Strip codec parameters — "audio/ogg; codecs=opus" → "audio/ogg"
-    const rawMime = response.headers.get('content-type') || 'audio/ogg';
-    const mimeType = rawMime.split(';')[0].trim();
+    const mimeType = (rawMime || 'audio/ogg').split(';')[0].trim();
     const ext = mimeToExt(mimeType);
-    console.log('[GROQ] Audio content-type:', rawMime, '→ using:', mimeType, `(${ext})`);
-    const audioBuffer = await response.arrayBuffer();
-    const audioFile = await toFile(Buffer.from(audioBuffer), `audio.${ext}`, { type: mimeType });
+    const audioFile = await toFile(buffer, `audio.${ext}`, { type: mimeType });
 
-    console.log('[GROQ] Audio transcription started');
+    console.log(`[GROQ] Audio transcription started (${mimeType}, ${buffer.length} bytes)`);
 
     const transcription = await groq.audio.transcriptions.create({
       file: audioFile,
@@ -74,6 +57,44 @@ export async function transcribeAudio(audioUrl: string, bearerToken?: string): P
     console.error('[GROQ] Transcription error:', err);
     return '[Audio - transcription échouée]';
   }
+}
+
+/**
+ * Download an audio file from `audioUrl` (optionally with a Bearer token)
+ * and transcribe it with Groq Whisper. Returns the transcribed text, or a
+ * fallback placeholder string when transcription is unavailable / fails.
+ */
+export async function transcribeAudio(audioUrl: string, bearerToken?: string): Promise<string> {
+  if (!getGroqClient()) {
+    console.warn('[GROQ] No GROQ_API_KEY configured — returning placeholder');
+    return '[Audio]';
+  }
+  try {
+    console.log('[GROQ] Downloading audio from:', audioUrl);
+    const headers: Record<string, string> = {};
+    if (bearerToken) headers['Authorization'] = `Bearer ${bearerToken}`;
+    const response = await fetch(audioUrl, { headers });
+    if (!response.ok) {
+      throw new Error(`Audio download failed: ${response.status} ${response.statusText}`);
+    }
+    const rawMime = response.headers.get('content-type') || 'audio/ogg';
+    const audioBuffer = await response.arrayBuffer();
+    return transcribeBuffer(Buffer.from(audioBuffer), rawMime);
+  } catch (err) {
+    console.error('[GROQ] Transcription error:', err);
+    return '[Audio - transcription échouée]';
+  }
+}
+
+/**
+ * Transcribe audio provided as base64 (e.g. Evolution's
+ * getBase64FromMediaMessage output for a WhatsApp voice note). A leading
+ * "data:...;base64," prefix is stripped if present.
+ */
+export async function transcribeAudioBase64(base64: string, mimeType = 'audio/ogg'): Promise<string> {
+  if (!base64) return '[Audio]';
+  const clean = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+  return transcribeBuffer(Buffer.from(clean, 'base64'), mimeType);
 }
 
 /**
