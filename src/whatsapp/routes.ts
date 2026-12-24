@@ -437,8 +437,17 @@ function handleCloserInbound(
         await sendTypingPresence(instanceName, senderPhone, 4000);
         const result = await generateCloserReply(businessId, senderPhone, text);
         if (result.reply) {
-          await evolutionProvider.sendText(businessId, senderPhone, result.reply, { force: true });
-          console.log(`[closer] replied to ${senderPhone} — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
+          // The agent may split one reply into several WhatsApp messages with [[SPLIT]]
+          // (e.g. the 3-part greeting). Send each bubble separately, human-feel.
+          const parts = result.reply.split('[[SPLIT]]').map((s) => s.trim()).filter(Boolean);
+          for (let i = 0; i < parts.length; i++) {
+            if (i > 0) {
+              await sendTypingPresence(instanceName, senderPhone, 1500);
+              await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 1200)));
+            }
+            await evolutionProvider.sendText(businessId, senderPhone, parts[i], { force: true });
+          }
+          console.log(`[closer] replied to ${senderPhone} in ${parts.length} msg — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
         }
       } catch (err) {
         console.error(`[closer] error for ${senderPhone}:`, err);
