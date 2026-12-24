@@ -447,7 +447,18 @@ function handleCloserInbound(
             }
             await evolutionProvider.sendText(businessId, senderPhone, parts[i], { force: true });
           }
-          console.log(`[closer] replied to ${senderPhone} in ${parts.length} msg — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
+          // The agent can request photos of our models via [[PHOTOS]]; send them after the text.
+          if (result.photoUrls && result.photoUrls.length > 0) {
+            for (const url of result.photoUrls) {
+              await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 500)));
+              try {
+                await evolutionProvider.sendImage(businessId, senderPhone, url);
+              } catch (e) {
+                console.error(`[closer] photo send failed (${url}):`, e);
+              }
+            }
+          }
+          console.log(`[closer] replied to ${senderPhone} in ${parts.length} msg + ${result.photoUrls?.length || 0} photo — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
         }
       } catch (err) {
         console.error(`[closer] error for ${senderPhone}:`, err);

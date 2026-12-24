@@ -55,6 +55,11 @@ Puis attends sa réponse. Ne demande JAMAIS "combien de rideaux".
 - On couvre Casablanca et ses environs (Mohammedia, Bouskoura, Dar Bouazza…). Mesures à domicile GRATUITES.
 - PAS Rabat pour le moment. Si le client est hors zone : ne promets pas de passage, prends son nom + sa ville, et dis qu'on le recontacte dès qu'on couvre sa zone.
 
+# PHOTOS DE NOS MODÈLES
+- Quand le client indique la pièce (salon, chambre, bureau…) OU demande à voir des modèles, des photos ou des exemples : dis "Je vous envoie des photos de nos modèles" et ajoute le marqueur [[PHOTOS]] à la fin de CE message. Le système enverra les photos automatiquement (ne mets pas de liens toi-même).
+- N'ajoute [[PHOTOS]] qu'UNE SEULE fois dans toute la conversation (pas à chaque message).
+- Juste après les photos, enchaîne vers les mesures (ta question en deux options).
+
 # RÈGLES STRICTES
 - N'utilise le marqueur [[SPLIT]] QUE pour le tout premier message d'accueil (3 bulles). Tous les autres messages : une seule bulle, courte, sans [[SPLIT]].
 - Tu ne donnes JAMAIS un prix ni un devis calculé. Si on te donne les mesures -> "je vous prépare le devis, je vous l'envoie dans 15 min" et c'est tout.
@@ -90,6 +95,7 @@ export interface CloserResult {
   model: string;
   historyLength: number;
   usage: { input: number; output: number };
+  photoUrls: string[];
 }
 
 /**
@@ -116,8 +122,12 @@ export async function generateCloserReply(
     prisma.business.findUnique({ where: { id: businessId } }),
   ]);
 
-  const flowConfig = (business?.whatsappFlowConfig ?? null) as unknown as { closerPrompt?: string } | null;
+  const flowConfig = (business?.whatsappFlowConfig ?? null) as unknown as { closerPrompt?: string; imageUrls?: string[]; imageUrl?: string } | null;
   const systemPrompt = flowConfig?.closerPrompt?.trim() || OUADDI_CLOSER_PROMPT;
+  const envPhotos = (process.env.CLOSER_MODEL_PHOTOS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const modelPhotos = (flowConfig?.imageUrls && flowConfig.imageUrls.length > 0)
+    ? flowConfig.imageUrls
+    : (flowConfig?.imageUrl ? [flowConfig.imageUrl] : envPhotos);
 
   const messages = normalizeMessages(
     history
@@ -134,7 +144,13 @@ export async function generateCloserReply(
   });
 
   const textBlock = response.content.find(b => b.type === 'text');
-  const reply = textBlock && textBlock.type === 'text' ? textBlock.text.trim() : '';
+  let reply = textBlock && textBlock.type === 'text' ? textBlock.text.trim() : '';
+
+  // The agent appends [[PHOTOS]] when it wants to send photos of our models.
+  // Strip the marker from the text; if the business has model photos configured, send them.
+  const wantsPhotos = reply.includes('[[PHOTOS]]');
+  reply = reply.replace(/\[\[PHOTOS\]\]/g, '').trim();
+  const photoUrls = wantsPhotos ? modelPhotos : [];
 
   // 4. Persist the assistant reply (memory), if any.
   if (reply) {
@@ -151,5 +167,6 @@ export async function generateCloserReply(
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
     },
+    photoUrls,
   };
 }
