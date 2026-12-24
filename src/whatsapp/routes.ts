@@ -403,7 +403,7 @@ function handleCloserInbound(
     return;
   }
 
-  const preDelay = 3_000 + Math.floor(Math.random() * 5_000); // 3–8 s human-feel delay
+  const preDelay = 2_000 + Math.floor(Math.random() * 3_000); // 2–5 s human-feel delay (speed to lead)
   setTimeout(() => {
     (async () => {
       try {
