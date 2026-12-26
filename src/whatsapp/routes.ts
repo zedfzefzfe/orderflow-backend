@@ -386,6 +386,64 @@ function closerReplyAllowed(phone: string): boolean {
   return wl.some(w => p.endsWith(w) || w.endsWith(p));
 }
 
+// A conversation is "handed off" once a human teammate has typed into it by hand.
+// From that point the agent stays silent so it never talks over the person closing
+// the deal. Set CLOSER_HANDOFF_HOURS to a positive number to make the handoff
+// expire after that many hours of human silence; 0 / unset = permanent per chat.
+async function isHumanHandled(businessId: string, phone: string): Promise<boolean> {
+  const hours = Number(process.env.CLOSER_HANDOFF_HOURS || '0');
+  const createdAt = hours > 0 ? { gte: new Date(Date.now() - hours * 3_600_000) } : undefined;
+  const count = await prisma.conversationMessage.count({
+    where: { businessId, phone, type: 'human', ...(createdAt ? { createdAt } : {}) },
+  });
+  return count > 0;
+}
+
+// Normalize a bubble for echo-matching: drop our control markers, collapse
+// whitespace, lowercase. Used to tell the agent's own echo apart from a human.
+function normalizeEcho(s: string): string {
+  return s.replace(/\[\[SPLIT\]\]|\[\[PHOTOS\]\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// Handles a business-side (fromMe) message for a closer business. The agent
+// persists every reply it generates as an 'assistant' row BEFORE sending, so a
+// fromMe whose text matches a recent assistant message is just our own echo and is
+// ignored. Anything else was typed by a human on WhatsApp Web — record it as
+// context (role 'assistant', type 'human') so the agent can read the whole
+// conversation, and mark the thread handed off so the agent goes quiet.
+async function handleCloserOutgoing(businessId: string, phone: string, text: string): Promise<void> {
+  const body = (text || '').trim();
+  if (!body) return; // media-only echo (image / sticker) — nothing to record
+
+  const since = new Date(Date.now() - 5 * 60_000);
+  const recent = await prisma.conversationMessage.findMany({
+    where: { businessId, phone, role: 'assistant', createdAt: { gte: since } },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+  });
+  // Build the exact set of bubbles the agent could have just sent (each [[SPLIT]]
+  // part, plus the whole reply for single-bubble messages). We match EXACTLY, not
+  // by substring: a loose match would mistake a short human line ("bonjour") for
+  // our echo and fail to hand off — the opposite of what we want. Better to err
+  // toward treating a message as human so the agent reliably backs off.
+  const ownBubbles = new Set<string>();
+  for (const m of recent) {
+    for (const part of m.content.split('[[SPLIT]]')) {
+      const n = normalizeEcho(part);
+      if (n) ownBubbles.add(n);
+    }
+    const whole = normalizeEcho(m.content);
+    if (whole) ownBubbles.add(whole);
+  }
+  const echo = normalizeEcho(body);
+  if (echo.length > 0 && ownBubbles.has(echo)) return; // our own echo — ignore
+
+  await prisma.conversationMessage.create({
+    data: { businessId, phone, role: 'assistant', type: 'human', content: body },
+  });
+  console.log(`[closer] human takeover on ${phone} — agent will stay silent on this conversation`);
+}
+
 // Handles one inbound message for a closer-mode business: generates the reply and
 // (if allowed) sends it with a short human-feel delay. Fire-and-forget; never throws.
 // A voice note (audio) is transcribed first (Groq Whisper, darija-aware) and the
@@ -407,6 +465,12 @@ function handleCloserInbound(
   setTimeout(() => {
     (async () => {
       try {
+        // If a human teammate has already stepped into this conversation, the
+        // agent stays out of it — no talking over the person closing the deal.
+        if (await isHumanHandled(businessId, senderPhone)) {
+          console.log(`[closer] ${senderPhone} handled by a human — agent staying silent`);
+          return;
+        }
         let text = incomingText?.trim() || '';
 
         // Voice note → transcribe it and use the transcript as the message.
@@ -510,8 +574,11 @@ async function processWebhook(instanceName: string, payload: Record<string, unkn
   if (event === 'messages.upsert' || event === 'MESSAGES_UPSERT') {
     const key = (data.key ?? {}) as Record<string, unknown>;
 
-    // Ignore messages we sent
-    if (key.fromMe === true) return;
+    // A message on the business side (fromMe) is EITHER the agent's own reply
+    // echoing back OR a human teammate typing by hand. For closer businesses we
+    // must look at it (to detect human takeover); for everyone else we ignore it
+    // exactly as before. So keep it as a flag instead of returning outright.
+    const fromMe = key.fromMe === true;
 
     const remoteJid = (key.remoteJid as string) ?? '';
     // Skip group chats (@g.us) and WhatsApp's @lid privacy identifier. When a
@@ -546,6 +613,14 @@ async function processWebhook(instanceName: string, payload: Record<string, unkn
     // to CLOSER_TEST_PHONES unless CLOSER_LIVE=true, so real customers get nothing
     // until go-live.
     if (isCloserBusiness(business.id)) {
+      if (fromMe) {
+        // Either the agent's own reply echoing back, or the human team typing by
+        // hand. handleCloserOutgoing ignores our echoes and, for a real human
+        // message, records it as context AND hands the conversation off so the
+        // agent stops talking over the human.
+        await handleCloserOutgoing(business.id, senderPhone, incomingText);
+        return;
+      }
       const audioMsg = (message.audioMessage as Record<string, unknown> | undefined)
         ?? (ephemeralInner.audioMessage as Record<string, unknown> | undefined);
       const audio = audioMsg
@@ -554,6 +629,9 @@ async function processWebhook(instanceName: string, payload: Record<string, unkn
       handleCloserInbound(business.id, instanceName, senderPhone, incomingText, audio);
       return;
     }
+
+    // Non-closer businesses: ignore our own outgoing messages (unchanged behaviour).
+    if (fromMe) return;
 
     const rawText = incomingText.toLowerCase();
 
