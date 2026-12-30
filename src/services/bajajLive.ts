@@ -40,13 +40,18 @@ async function shopId(): Promise<string | null> {
 async function send(phone: string, text: string) {
   const id = await shopId();
   if (!id) throw new Error('no WhatsApp number linked');
-  await evolutionProvider.sendText(id, phone, text, { force: true });
+  const parts = bubbles(text);
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) await new Promise((r) => setTimeout(r, BUBBLE_MS + Math.random() * BUBBLE_MS));
+    await evolutionProvider.sendText(id, phone, parts[i], { force: true });
+  }
 }
 
 type Json = Record<string, unknown>;
 type Mode = 'off' | 'test' | 'on';
 
 const GROUP_MS = Number(process.env.BAJAJ_GROUP_MS || 7_000); // several quick messages → one answer
+const BUBBLE_MS = Number(process.env.BAJAJ_BUBBLE_MS || 1_500); // 1.5 to 3 s between two messages
 const STALE_MS = 60 * 60_000;       // no reply for 1 h → the unfinished lead goes to the CRM
 const MAX_ANSWERS = 15;             // then a salesperson takes over: caps what one chatty client can cost
 const MAX_AGE_S = 15 * 60;          // ignore old messages replayed when the phone reconnects
@@ -57,6 +62,12 @@ const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur la Pulsar N250",
   "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
 ].map(plain);
+
+/** Like a person typing: the answer first, then the question in its own message. */
+export function bubbles(reply: string): string[] {
+  const m = reply.trim().match(/^([\s\S]*(?:[.!?؟…]|\p{Extended_Pictographic}\uFE0F?))\s+([^\n]+[?؟](?:\s*\p{Extended_Pictographic}\uFE0F?)?)$/u);
+  return m ? [m[1].trim(), m[2].trim()] : [reply.trim()];
+}
 
 interface Lead {
   adId: string | null;
@@ -256,7 +267,7 @@ async function handleOutgoing(phone: string, text: string) {
     orderBy: { createdAt: 'desc' },
     take: 10,
   });
-  if (text && recent.some((m) => norm(m.content) === norm(text))) return;
+  if (text && recent.some((m) => [m.content, ...bubbles(m.content)].some((part) => norm(part) === norm(text)))) return;
   await prisma.conversationMessage.create({
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: 'human', content: text || '[média]' },
   });
