@@ -111,9 +111,10 @@ export interface Lesson {
   createdAt: string;
 }
 
-interface AgentConfig {
+export interface AgentConfig {
   closerPrompt?: string | null;
   lessons?: Lesson[];
+  live?: { mode: 'off' | 'test' | 'on'; testPhones: string[]; shopId?: string };
 }
 
 const CARD_KEYS = ['modele', 'paiement', 'situation', 'permis', 'delai', 'nom', 'ville', 'telephone'] as const;
@@ -176,7 +177,7 @@ Le patron a corrigé ces réponses. Retiens l'idée et le ton, et applique-les a
 
 // ── Config (prompt + corrections) ─────────────────────────────────────────────
 
-async function readConfig(): Promise<AgentConfig> {
+export async function readConfig(): Promise<AgentConfig> {
   const row = await prisma.business.upsert({
     where: { id: BAJAJ_BUSINESS_ID },
     update: {},
@@ -185,7 +186,7 @@ async function readConfig(): Promise<AgentConfig> {
   return (row.whatsappFlowConfig ?? {}) as unknown as AgentConfig;
 }
 
-async function writeConfig(cfg: AgentConfig): Promise<void> {
+export async function writeConfig(cfg: AgentConfig): Promise<void> {
   await prisma.business.update({
     where: { id: BAJAJ_BUSINESS_ID },
     data: { whatsappFlowConfig: JSON.parse(JSON.stringify(cfg)) },
@@ -243,7 +244,7 @@ export async function addLesson(messageId: string, good: string) {
 /** Newest messages, oldest first, merged so roles alternate and the first is the client's. */
 async function loadHistory(phone: string) {
   const rows = await prisma.conversationMessage.findMany({
-    where: { businessId: BAJAJ_BUSINESS_ID, phone },
+    where: { businessId: BAJAJ_BUSINESS_ID, phone, role: { in: ['user', 'assistant'] } },
     orderBy: { createdAt: 'desc' },
     take: HISTORY_LIMIT,
   });
@@ -258,16 +259,62 @@ async function loadHistory(phone: string) {
   return out;
 }
 
+type Msg = { role: 'user' | 'assistant'; content: string };
+
+interface Usage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_creation_input_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+}
+
+// Same model and same instructions as a plain call, but cheaper:
+// - the instructions are cached for 1 hour, so re-reading them costs 20x less;
+// - no long hidden thinking before a two-sentence answer.
+// If the API ever refuses these options, the plain call is used instead.
+async function ask(system: string, messages: Msg[]) {
+  const plain = { model: MODEL, max_tokens: 2048, system, messages };
+  const thinking = MODEL.startsWith('claude-sonnet-5-5')
+    ? { thinking: { type: 'between_tools' } }
+    : MODEL.startsWith('claude-haiku-5-5') ? { thinking: { type: 'disabled' } } : {};
+  const cheap = {
+    ...plain,
+    ...thinking,
+    system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+  };
+  try {
+    // The installed SDK is older than these options, hence the cast.
+    return await getClient().messages.create(cheap as unknown as typeof plain);
+  } catch (err) {
+    const e = err as { status?: number; message?: string };
+    if (/credit balance/i.test(e.message ?? '')) {
+      throw new Error("Le crédit Anthropic est épuisé. Ajoute du crédit sur platform.claude.com, puis réessaie.");
+    }
+    if (e.status !== 400) throw err;
+    console.warn('[bajaj-agent] cheaper options refused, plain call used:', e.message);
+    return getClient().messages.create(plain);
+  }
+}
+
+// Dollars per million tokens (platform.claude.com, 30 Dec 2026). Only shown on the test page.
+const PRICES: Record<string, { in: number; write: number; read: number; out: number }> = {
+  'claude-sonnet-5-5': { in: 2, write: 4, read: 0.1, out: 10 },
+  'claude-sonnet-5-6': { in: 2, write: 4, read: 0.1, out: 10 },
+  'claude-haiku-5-5': { in: 0.1, write: 0.2, read: 0.01, out: 0.5 },
+};
+
+function costUsd(u: Usage): number | null {
+  const p = PRICES[MODEL];
+  if (!p) return null;
+  return ((u.input_tokens ?? 0) * p.in + (u.cache_creation_input_tokens ?? 0) * p.write
+    + (u.cache_read_input_tokens ?? 0) * p.read + (u.output_tokens ?? 0) * p.out) / 1e6;
+}
+
 async function answer(phone: string) {
   const [cfg, messages] = await Promise.all([readConfig(), loadHistory(phone)]);
   if (messages[messages.length - 1]?.role !== 'user') throw new Error('Aucun message client à traiter.');
 
-  const response = await getClient().messages.create({
-    model: MODEL,
-    max_tokens: 2048,
-    system: buildSystemPrompt(cfg),
-    messages,
-  });
+  const response = await ask(buildSystemPrompt(cfg), messages);
   const block = response.content.find((b) => b.type === 'text');
   const { reply, card } = parseReply(block?.type === 'text' ? block.text : '');
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
@@ -277,13 +324,15 @@ async function answer(phone: string) {
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: status === 'non_eligible' ? CLOSED : 'text', content: reply },
   });
   return {
+    silent: false as const,
     messageId: saved.id,
     reply,
     card,
     status,
     closed: status === 'non_eligible',
     model: MODEL,
-    usage: { input: response.usage?.input_tokens ?? 0, output: response.usage?.output_tokens ?? 0 },
+    usage: response.usage as Usage,
+    costUsd: costUsd(response.usage as Usage),
   };
 }
 
@@ -296,7 +345,7 @@ export async function chat(phone: string, message: string) {
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
     orderBy: { createdAt: 'desc' },
   });
-  if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true, silent: true };
+  if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true as const, silent: true as const };
   try {
     return await answer(phone);
   } catch (err) {

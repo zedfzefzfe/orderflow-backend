@@ -1,0 +1,339 @@
+// ── Bajaj agent on WhatsApp ───────────────────────────────────────────────────
+// Answers ONLY people who come from a Meta ad. Everyone else (existing clients,
+// friends, suppliers) gets nothing, is not stored and never reaches the model.
+//
+// One marker row per ad lead (role 'system', type 'ad') holds what we know about it.
+// No marker = not our conversation.
+
+import { randomUUID } from 'node:crypto';
+import { prisma } from '../lib/prisma.js';
+import { evolutionProvider } from '../whatsapp/evolutionProvider.js';
+import { transcribeAudioBase64 } from './transcription.js';
+import { BAJAJ_BUSINESS_ID, Card, LeadStatus, chat, readConfig, writeConfig } from './bajajAgent.js';
+
+// The number is linked with OrderFlow's own QR code, from an OrderFlow account whose
+// shop is called "Bajaj Maroc". The first such account to receive a message is
+// remembered, so nobody can take the agent over by signing up with the same name.
+const SHOP_NAME = 'bajaj maroc';
+const instances = new Map<string, boolean>();
+
+export async function isBajajInstance(instanceName: string): Promise<boolean> {
+  const known = instances.get(instanceName);
+  if (known !== undefined) return known;
+  const shop = await prisma.business.findFirst({ where: { whatsappInstanceName: instanceName } });
+  if (!shop) return false; // not saved yet: ask again next time
+  let mine = false;
+  if (plain(shop.name) === SHOP_NAME) {
+    const cfg = await readConfig();
+    if (!cfg.live?.shopId) await writeConfig({ ...cfg, live: { mode: 'test', testPhones: [], ...cfg.live, shopId: shop.id } });
+    mine = (cfg.live?.shopId ?? shop.id) === shop.id;
+  }
+  instances.set(instanceName, mine);
+  return mine;
+}
+
+/** The OrderFlow account that owns the WhatsApp number (the conversations stay under BAJAJ_BUSINESS_ID). */
+async function shopId(): Promise<string | null> {
+  return (await readConfig()).live?.shopId ?? null;
+}
+
+async function send(phone: string, text: string) {
+  const id = await shopId();
+  if (!id) throw new Error('no WhatsApp number linked');
+  await evolutionProvider.sendText(id, phone, text, { force: true });
+}
+
+type Json = Record<string, unknown>;
+type Mode = 'off' | 'test' | 'on';
+
+const GROUP_MS = Number(process.env.BAJAJ_GROUP_MS || 7_000); // several quick messages → one answer
+const STALE_MS = 60 * 60_000;       // no reply for 1 h → the unfinished lead goes to the CRM
+const MAX_AGE_S = 15 * 60;          // ignore old messages replayed when the phone reconnects
+
+// Backup when WhatsApp drops the ad reference: the exact text pre-filled in the ads.
+const AD_TEXTS = [
+  "Bonjour, je veux plus d'informations sur les motos Bajaj",
+  "Bonjour, je veux plus d'informations sur la Pulsar N250",
+  "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
+].map(plain);
+
+interface Lead {
+  adId: string | null;
+  adTitle: string | null;
+  name: string | null;
+  test: boolean;
+  card: Card | null;
+  status: LeadStatus;
+  crm: 'none' | 'partial' | 'full';
+}
+
+function plain(s: string): string {
+  return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+const obj = (v: unknown): Json => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {});
+const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const samePhone = (a: string, b: string) => {
+  const x = a.replace(/\D/g, '').slice(-9), y = b.replace(/\D/g, '').slice(-9);
+  return x.length === 9 && x === y;
+};
+
+/** The ad a message came from, wherever WhatsApp put the reference; null = not from an ad. */
+export function findAd(data: Json): { id: string | null; title: string | null } | null {
+  let found: { id: string | null; title: string | null } | null = null;
+  const walk = (v: unknown, depth: number) => {
+    if (found || depth > 7 || !v || typeof v !== 'object') return;
+    const o = v as Json;
+    const ad = obj(o.externalAdReply);
+    if (ad.sourceType === 'ad' || str(ad.ctwaClid)) {
+      found = { id: str(ad.sourceId), title: str(ad.title) };
+      return;
+    }
+    if (/ctwa_ad|fb_ads/i.test(`${o.entryPointConversionSource ?? ''} ${o.conversionSource ?? ''}`)) {
+      found = { id: str(ad.sourceId), title: str(ad.title) };
+      return;
+    }
+    // A quoted message can carry someone else's ad reference: don't look inside it.
+    for (const [k, child] of Object.entries(o)) if (k !== 'quotedMessage') walk(child, depth + 1);
+  };
+  walk(data.message, 0);
+  walk(data.contextInfo, 0);
+  return found;
+}
+
+function content(message: Json): { text: string; audio: Json | null } {
+  const inner = obj(obj(message.ephemeralMessage).message);
+  const m = Object.keys(inner).length ? inner : message;
+  const text = str(m.conversation) ?? str(obj(m.extendedTextMessage).text) ?? str(obj(m.imageMessage).caption) ?? '';
+  return { text, audio: m.audioMessage ? obj(m.audioMessage) : null };
+}
+
+// ── Lead marker ───────────────────────────────────────────────────────────────
+
+async function getLead(phone: string) {
+  const row = await prisma.conversationMessage.findFirst({
+    where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'system', type: 'ad' },
+  });
+  return row ? { id: row.id, data: JSON.parse(row.content) as Lead } : null;
+}
+
+async function saveLead(id: string, data: Lead) {
+  await prisma.conversationMessage.update({ where: { id }, data: { content: JSON.stringify(data) } });
+}
+
+async function humanHandled(phone: string): Promise<boolean> {
+  return !!(await prisma.conversationMessage.findFirst({ where: { businessId: BAJAJ_BUSINESS_ID, phone, type: 'human' } }));
+}
+
+// ── Incoming messages ─────────────────────────────────────────────────────────
+
+const seen = new Set<string>();
+const pending = new Map<string, { items: { text: string; audioKey?: Json; mime?: string }[]; timer: NodeJS.Timeout }>();
+const running = new Map<string, Promise<void>>();
+
+export async function handleBajajWebhook(payload: Json): Promise<void> {
+  const event = String(payload.event ?? '').toLowerCase().replace('_', '.');
+  if (event !== 'messages.upsert') return;
+  const list = Array.isArray(payload.data) ? payload.data : [payload.data];
+  for (const item of list) await handleMessage(obj(item));
+}
+
+async function handleMessage(data: Json): Promise<void> {
+  const key = obj(data.key);
+  // Contacts hidden behind a privacy id (@lid) carry their real number next to it.
+  const jid = [key.remoteJid, key.remoteJidAlt, key.senderPn].map((v) => String(v ?? '')).find((v) => v.endsWith('@s.whatsapp.net'));
+  if (!jid || String(key.remoteJid).endsWith('@g.us')) return;
+  const phone = jid.split('@')[0].split(':')[0];
+
+  const id = String(key.id ?? '');
+  if (id) {
+    if (seen.has(id)) return; // WhatsApp can deliver the same message twice
+    seen.add(id);
+    if (seen.size > 3000) seen.delete(seen.values().next().value as string);
+  }
+  const sentAt = Number(data.messageTimestamp ?? 0);
+  if (sentAt && Date.now() / 1000 - sentAt > MAX_AGE_S) return;
+
+  const { text, audio } = content(obj(data.message));
+
+  if (key.fromMe === true) {
+    await handleOutgoing(phone, text);
+    return;
+  }
+  if (!text && !audio) return;
+
+  const { live } = await readConfig();
+  const mode: Mode = live?.mode ?? 'test';
+  if (mode === 'off') return;
+  const isTest = (live?.testPhones ?? []).some((p) => samePhone(p, phone));
+  if (mode === 'test' && !isTest) return;
+
+  const ad = findAd(data) ?? (AD_TEXTS.includes(plain(text)) ? { id: null, title: null } : null);
+  if (!(await getLead(phone))) {
+    if (!ad && !isTest) return; // not from an ad: stay silent
+    const lead: Lead = {
+      adId: ad?.id ?? null, adTitle: ad?.title ?? null, name: str(data.pushName),
+      test: isTest, card: null, status: 'en_cours', crm: 'none',
+    };
+    await prisma.conversationMessage.create({
+      data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'system', type: 'ad', content: JSON.stringify(lead) },
+    });
+    console.log(`[bajaj-live] new ad lead (${ad?.id ?? 'text match / test phone'})`);
+  }
+
+  const wait = pending.get(phone);
+  if (wait) clearTimeout(wait.timer);
+  const items = [...(wait?.items ?? []), { text, audioKey: !text && audio ? key : undefined, mime: str(audio?.mimetype) ?? undefined }];
+  pending.set(phone, { items, timer: setTimeout(() => flush(phone), GROUP_MS) });
+}
+
+function flush(phone: string) {
+  const items = pending.get(phone)?.items ?? [];
+  pending.delete(phone);
+  // One answer at a time per client.
+  const next = (running.get(phone) ?? Promise.resolve())
+    .then(() => respond(phone, items))
+    .catch((err) => console.error('[bajaj-live] reply failed:', err))
+    .finally(() => { if (running.get(phone) === next) running.delete(phone); });
+  running.set(phone, next);
+}
+
+async function respond(phone: string, items: { text: string; audioKey?: Json; mime?: string }[]) {
+  if (await humanHandled(phone)) return;
+  const texts: string[] = [];
+  for (const it of items) {
+    if (it.text) { texts.push(it.text); continue; }
+    const media = it.audioKey ? await evolutionProvider.getMediaBase64((await shopId()) ?? '', it.audioKey).catch(() => null) : null;
+    const t = media ? (await transcribeAudioBase64(media.base64, media.mimetype || it.mime)).trim() : '';
+    if (t && !t.startsWith('[Audio')) texts.push(t);
+  }
+  if (!texts.length) {
+    const ask = "Je n'ai pas pu écouter votre message vocal. Pouvez-vous me l'écrire ? 🙏";
+    await prisma.conversationMessage.create({ data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: 'text', content: ask } });
+    await send(phone, ask);
+    return;
+  }
+
+  const result = await chat(phone, texts.join('\n'));
+  if (result.silent) return;
+  if (await humanHandled(phone)) return; // someone from the team answered meanwhile
+  await send(phone, result.reply);
+
+  const lead = await getLead(phone);
+  if (!lead) return;
+  const data: Lead = { ...lead.data, card: result.card, status: result.status };
+  await saveLead(lead.id, data);
+  const c = result.card;
+  const complete = result.status === 'non_eligible' || (result.status !== 'en_cours' && !!c.nom && !!c.ville);
+  if (complete && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
+}
+
+/** A message sent from the business phone: our own echo, or a colleague who takes over. */
+async function handleOutgoing(phone: string, text: string) {
+  if (!(await getLead(phone))) return;
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const recent = await prisma.conversationMessage.findMany({
+    where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
+    orderBy: { createdAt: 'desc' },
+    take: 10,
+  });
+  if (text && recent.some((m) => norm(m.content) === norm(text))) return;
+  await prisma.conversationMessage.create({
+    data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: 'human', content: text || '[média]' },
+  });
+  console.log('[bajaj-live] a colleague took over, the agent stays silent in this chat');
+}
+
+// ── CRM ───────────────────────────────────────────────────────────────────────
+// Same project and same public, insert-only key as the website form.
+
+const CRM_URL = 'https://atmhogszqcskjedmvhdm.supabase.co/rest/v1/leads';
+const CRM_KEY = 'sb_publishable_Ractp8htLqSb0ESxsCs2Og_KTEi7PKz';
+const MODELS: Record<string, string> = { N125: 'Pulsar N125', N250: 'Pulsar N250', RS200: 'Pulsar RS200', NS400Z: 'Pulsar NS 400Z' };
+const SITUATIONS: Record<string, string> = {
+  cdi: 'Salarié CDI (plus d’1 an)', cdd: 'Salarié CDD', 'auto-entrepreneur': 'Auto-entrepreneur',
+  societe: 'Chef d’entreprise / Société', 'auto-ecole': 'Auto-école', retraite: 'Retraité',
+  militaire: 'Militaire / Forces auxiliaires', informel: 'Secteur informel', autre: 'Autre',
+};
+
+export function crmRow(phone: string, d: Lead, complete: boolean) {
+  const c = d.card;
+  const local = phone.startsWith('212') ? '0' + phone.slice(3) : '+' + phone;
+  const given = c?.telephone && c.telephone.replace(/\D/g, '').length >= 9 ? c.telephone : null;
+  const paiement = c?.paiement === 'cash' ? 'Au comptant' : c?.paiement === 'credit' ? 'Crédit à 0 %' : null;
+  const situation = c?.situation ?? null;
+  const facts = [
+    c?.permis && `🪪 Permis: ${c.permis}`,
+    c?.delai && `📅 ${c.delai}`,
+    paiement && `💳 ${paiement}${situation ? ` (${SITUATIONS[situation] ?? situation})` : ''}`,
+  ].filter(Boolean).join(' · ');
+  const head = !complete ? '⏸ Conversation WhatsApp incomplète'
+    : d.status === 'non_eligible' ? '⚠️ Non éligible au crédit (agent WhatsApp)'
+    : d.status === 'a_verifier' ? '⚠️ À vérifier avec le lead' : '🔥 Agent WhatsApp';
+  return {
+    id: randomUUID(),
+    nom: (d.test ? 'TEST - ' : '') + (c?.nom ?? d.name ?? 'Lead WhatsApp'),
+    telephone: given ?? local,
+    ville: c?.ville ?? null,
+    modele: (c?.modele && MODELS[c.modele]) || null,
+    paiement,
+    situation_pro: (situation && SITUATIONS[situation]) || null,
+    source: 'whatsapp',
+    notes: [head + (facts ? ' · ' + facts : ''), given && !samePhone(given, phone) ? `📱 WhatsApp: ${local}` : ''].filter(Boolean).join('\n'),
+    utm_source: 'whatsapp',
+    utm_content: d.adId ?? '',
+    utm_term: d.adTitle ?? '',
+  };
+}
+
+async function sendToCrm(phone: string, id: string, data: Lead, complete: boolean) {
+  try {
+    const res = await fetch(CRM_URL, {
+      method: 'POST',
+      headers: { apikey: CRM_KEY, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify(crmRow(phone, data, complete)),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 300)}`);
+    await saveLead(id, { ...data, crm: complete ? 'full' : 'partial' });
+  } catch (err) {
+    console.error('[bajaj-live] CRM:', err); // the sweep below tries again
+  }
+}
+
+/** Leads who stopped answering, and leads the CRM refused the first time. */
+export async function sweepLeads(now = Date.now()) {
+  const rows = await prisma.conversationMessage.findMany({
+    where: { businessId: BAJAJ_BUSINESS_ID, role: 'system', type: 'ad', createdAt: { gte: new Date(now - 3 * 86_400_000) } },
+  });
+  for (const row of rows) {
+    const data = JSON.parse(row.content) as Lead;
+    if (data.crm !== 'none') continue;
+    const last = await prisma.conversationMessage.findFirst({
+      where: { businessId: BAJAJ_BUSINESS_ID, phone: row.phone, role: { in: ['user', 'assistant'] } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (now - (last ?? row).createdAt.getTime() < STALE_MS) continue;
+    const c = data.card;
+    await sendToCrm(row.phone, row.id, data, data.status === 'non_eligible' || (data.status !== 'en_cours' && !!c?.nom && !!c?.ville));
+  }
+}
+setInterval(() => { sweepLeads().catch((err) => console.error('[bajaj-live] sweep:', err)); }, 10 * 60_000).unref();
+
+// ── Mode (test page) ───────────────────────────────────────────
+
+export async function liveState() {
+  const { live } = await readConfig();
+  const [shop, leads] = await Promise.all([
+    live?.shopId
+      ? prisma.business.findUnique({ where: { id: live.shopId } })
+      : prisma.business.findFirst({ where: { name: { equals: SHOP_NAME, mode: 'insensitive' }, whatsappInstanceName: { not: null } } }),
+    prisma.conversationMessage.count({ where: { businessId: BAJAJ_BUSINESS_ID, role: 'system', type: 'ad' } }),
+  ]);
+  return { linked: !!shop, connected: !!shop?.whatsappConnected, mode: live?.mode ?? 'test', testPhones: live?.testPhones ?? [], leads };
+}
+
+export async function setLive(mode: Mode, testPhones: string[]) {
+  const cfg = await readConfig();
+  await writeConfig({ ...cfg, live: { ...cfg.live, mode, testPhones } });
+  return liveState();
+}
