@@ -93,7 +93,7 @@ export const DEFAULT_BAJAJ_PROMPT = `Tu es l'assistant commercial de Bajaj Maroc
 // Always appended, whatever the owner writes in the prompt: the CRM card depends on it.
 const CARD_RULES = `# FICHE INTERNE (obligatoire, invisible pour le client)
 Après CHAQUE message, ajoute sur une nouvelle ligne [[FICHE]] suivi d'un JSON sur une seule ligne, avec exactement ces clés. Mets null tant que le client ne l'a pas dit lui-même. Ne devine rien.
-[[FICHE]]{"modele":null,"paiement":null,"situation":null,"permis":null,"delai":null,"nom":null,"ville":null,"telephone":null}
+[[FICHE]]{"modele":null,"paiement":null,"situation":null,"permis":null,"delai":null,"nom":null,"ville":null,"telephone":null,"photos":null}
 - modele : "N125" | "N250" | "RS200" | "NS400Z"
 - paiement : "cash" | "credit"
 - situation : "cdi" (plus d'un an) | "cdi moins d'un an" | "cdd" | "auto-entrepreneur" | "societe" | "auto-ecole" | "retraite" | "militaire" | "informel" | "autre"
@@ -101,6 +101,9 @@ Après CHAQUE message, ajoute sur une nouvelle ligne [[FICHE]] suivi d'un JSON s
 - delai : "ce mois" | "3 mois" | "plus tard" | "essai"
 - Si le client dit CDI sans la durée, laisse situation à null.
 - nom, ville, telephone : texte libre
+- photos : "N125" | "N250" | "NS400Z" | "toutes", UNIQUEMENT si le client demande à voir des photos, des images ou la moto dans son DERNIER message (ex. : "envoie des photos", "bghit nchouf tsawer", "sift lia tswira", "صيفط ليا تصاور", "وريني الموطور"). Sinon null, à chaque fois.
+  Il ne dit pas quelle moto : prends celle dont vous parlez déjà. Si vous ne parlez d'aucune moto, demande laquelle et laisse null.
+  Les photos partent toutes seules juste avant ton message : écris une phrase courte et une question, sans lien et sans "[photo]". Ne dis jamais que tu ne peux pas envoyer de photos, et ne propose jamais de photos toi-même.
 Ne parle jamais de cette fiche au client.`;
 
 export interface Lesson {
@@ -137,15 +140,26 @@ export function leadStatus(c: Card): LeadStatus {
 const CLOSED = 'closed';
 const DONE = 'done';
 
+export const PHOTO_MODELS = ['N125', 'N250', 'NS400Z'] as const;
+export type PhotoModel = (typeof PHOTO_MODELS)[number];
+
+function photosAsked(v: unknown): PhotoModel[] {
+  if (typeof v !== 'string') return [];
+  if (/tou(te)?s/i.test(v)) return [...PHOTO_MODELS];
+  return PHOTO_MODELS.filter((m) => v.toUpperCase().includes(m.replace('Z', '')));
+}
+
 /** Splits the visible reply from the internal card. The card never reaches the client. */
-export function parseReply(raw: string): { reply: string; card: Card } {
+export function parseReply(raw: string): { reply: string; card: Card; photos: PhotoModel[] } {
   const at = raw.indexOf('[[FICHE]]');
   const reply = (at === -1 ? raw : raw.slice(0, at)).trim();
   const card = Object.fromEntries(CARD_KEYS.map((k) => [k, null])) as Card;
+  let photos: PhotoModel[] = [];
   if (at !== -1) {
     const json = raw.slice(at).match(/\{[^{}]*\}/)?.[0];
     try {
       const data = JSON.parse(json ?? '{}') as Record<string, unknown>;
+      photos = photosAsked(data.photos);
       for (const k of CARD_KEYS) {
         const v = data[k];
         if (typeof v === 'string' && v.trim()) {
@@ -157,7 +171,7 @@ export function parseReply(raw: string): { reply: string; card: Card } {
       console.warn('[bajaj-agent] unreadable card');
     }
   }
-  return { reply, card };
+  return { reply, card, photos };
 }
 
 export function buildSystemPrompt(cfg: AgentConfig): string {
@@ -316,7 +330,7 @@ async function answer(phone: string) {
 
   const response = await ask(buildSystemPrompt(cfg), messages);
   const block = response.content.find((b) => b.type === 'text');
-  const { reply, card } = parseReply(block?.type === 'text' ? block.text : '');
+  const { reply, card, photos } = parseReply(block?.type === 'text' ? block.text : '');
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
 
   const status = leadStatus(card);
@@ -333,6 +347,7 @@ async function answer(phone: string) {
     messageId: saved.id,
     reply,
     card,
+    photos,
     status,
     closed: type !== 'text',
     model: MODEL,

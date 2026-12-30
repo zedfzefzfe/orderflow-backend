@@ -40,7 +40,8 @@ export interface WhatsAppProvider {
   getPairingCode(businessId: string, phoneNumber: string): Promise<string>;
   getStatus(businessId: string): Promise<{ connected: boolean }>;
   sendText(businessId: string, to: string, text: string, opts?: { force?: boolean }): Promise<void>;
-  sendImage(businessId: string, to: string, imageUrl: string, caption?: string): Promise<void>;
+  /** imageUrl: a public link, or the image itself in base64. */
+  sendImage(businessId: string, to: string, imageUrl: string, caption?: string, opts?: { force?: boolean }): Promise<void>;
   sendVideo(businessId: string, to: string, videoUrl: string, caption?: string): Promise<void>;
   sendDocument(businessId: string, to: string, documentUrl: string, fileName: string): Promise<void>;
   /** Sends as a WhatsApp voice note (the waveform bubble), not a file attachment. */
@@ -260,7 +261,7 @@ export const evolutionProvider: WhatsAppProvider = {
     }, 0, opts?.force === true);
   },
 
-  async sendImage(businessId, to, imageUrl, caption) {
+  async sendImage(businessId, to, imageUrl, caption, opts) {
     const name = instanceNameFor(businessId);
     await evoFetch(`/message/sendMedia/${name}`, {
       method: 'POST',
@@ -271,7 +272,7 @@ export const evolutionProvider: WhatsAppProvider = {
         media: imageUrl,
         caption: caption ?? '',
       }),
-    });
+    }, 0, opts?.force === true);
   },
 
   async sendVideo(businessId, to, videoUrl, caption) {
