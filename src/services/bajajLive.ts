@@ -6,10 +6,11 @@
 // No marker = not our conversation.
 
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { prisma } from '../lib/prisma.js';
 import { evolutionProvider } from '../whatsapp/evolutionProvider.js';
 import { transcribeAudioBase64 } from './transcription.js';
-import { BAJAJ_BUSINESS_ID, Card, LeadStatus, chat, readConfig, writeConfig } from './bajajAgent.js';
+import { BAJAJ_BUSINESS_ID, Card, LeadStatus, PhotoModel, chat, readConfig, writeConfig } from './bajajAgent.js';
 
 // The number is linked with OrderFlow's own QR code, from an OrderFlow account whose
 // shop is called "Bajaj" or "Bajaj Maroc". The first such account to receive a message is
@@ -45,6 +46,40 @@ async function send(phone: string, text: string) {
   for (let i = 0; i < parts.length; i++) {
     if (i > 0) await new Promise((r) => setTimeout(r, BUBBLE_MS + Math.random() * BUBBLE_MS));
     await evolutionProvider.sendText(id, phone, parts[i], { force: true });
+  }
+}
+
+// Photos of the bikes, in assets/bajaj. Sent only when the client asks for them.
+const PHOTOS: Record<PhotoModel, string[]> = {
+  N125: ['n125-violet', 'n125-rouge'],
+  N250: ['n250-noir-1', 'n250-noir-2'],
+  NS400Z: ['ns400z-rouge-1', 'ns400z-rouge-2'],
+};
+const photoCaption = (m: PhotoModel) => `Pulsar ${m}`;
+const PHOTO_CAPTIONS = (Object.keys(PHOTOS) as PhotoModel[]).map(photoCaption);
+const photoFiles = new Map<string, string>();
+
+async function photo(name: string): Promise<string> {
+  let file = photoFiles.get(name);
+  if (!file) {
+    file = (await readFile(new URL(`../../assets/bajaj/${name}.jpg`, import.meta.url))).toString('base64');
+    photoFiles.set(name, file);
+  }
+  return file;
+}
+
+/** One bike: all its photos. Several bikes: one photo each. */
+async function sendPhotos(phone: string, models: PhotoModel[]) {
+  const id = await shopId();
+  if (!id) return;
+  for (const m of models) {
+    for (const name of models.length > 1 ? PHOTOS[m].slice(0, 1) : PHOTOS[m]) {
+      try {
+        await evolutionProvider.sendImage(id, phone, await photo(name), photoCaption(m), { force: true });
+      } catch (err) {
+        console.error(`[bajaj-live] photo ${name} not sent:`, err); // the text still goes out
+      }
+    }
   }
 }
 
@@ -288,6 +323,7 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
     await prisma.conversationMessage.delete({ where: { id: result.messageId } });
     return;
   }
+  if (result.photos.length) await sendPhotos(phone, result.photos);
   await send(phone, result.reply);
 
   const lead = await getLead(phone);
@@ -306,6 +342,7 @@ function goodbye(text: string): string {
 /** A message sent from the business phone: our own echo, or a colleague who takes over. */
 async function handleOutgoing(phone: string, text: string) {
   if (!(await getLead(phone))) return;
+  if (PHOTO_CAPTIONS.includes(text.trim())) return; // our own photo coming back
   const norm = (s: string) => s.replace(MARKS, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const recent = await prisma.conversationMessage.findMany({
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
