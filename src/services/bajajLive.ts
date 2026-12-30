@@ -58,6 +58,9 @@ const MAX_ANSWERS = 15;             // then a salesperson takes over: caps what 
 const MAX_AGE_S = 15 * 60;          // ignore old messages replayed when the phone reconnects
 
 // Backup when WhatsApp drops the ad reference: the exact text pre-filled in the ads.
+// Loose fragments of the ad's automatic welcome, so a colleague takeover is told apart from it.
+const WELCOMES = ['bienvenue chez bajaj', 'dites nous comment nous pouvons', 'comment pouvons nous vous aider', 'merci de l interet', 'merci pour votre interet'];
+
 const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur les motos Bajaj",
   "Bonjour, je veux plus d'informations sur la Pulsar N250",
@@ -282,6 +285,11 @@ async function handleOutgoing(phone: string, text: string) {
     take: 10,
   });
   if (text && recent.some((m) => [m.content, ...bubbles(m.content)].some((part) => norm(part) === norm(text)))) return;
+  // Meta's automatic ad welcome leaves from the business number; never a colleague.
+  if (WELCOMES.some((w) => plain(text).includes(w))) return;
+  // A message from the business number before the agent has even replied is that
+  // welcome or an auto-reply, not a human stepping in: ignore it so the agent stays live.
+  if (!recent.length) return;
   await prisma.conversationMessage.create({
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: 'human', content: text || '[média]' },
   });
