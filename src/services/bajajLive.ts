@@ -48,6 +48,7 @@ type Mode = 'off' | 'test' | 'on';
 
 const GROUP_MS = Number(process.env.BAJAJ_GROUP_MS || 7_000); // several quick messages → one answer
 const STALE_MS = 60 * 60_000;       // no reply for 1 h → the unfinished lead goes to the CRM
+const MAX_ANSWERS = 15;             // then a salesperson takes over: caps what one chatty client can cost
 const MAX_AGE_S = 15 * 60;          // ignore old messages replayed when the phone reconnects
 
 // Backup when WhatsApp drops the ad reference: the exact text pre-filled in the ads.
@@ -214,7 +215,19 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
     return;
   }
 
-  const result = await chat(phone, texts.join('\n'));
+  const mine = { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' };
+  const answers = await prisma.conversationMessage.count({ where: { ...mine, type: { in: ['text', 'closed'] } } });
+  if (answers >= MAX_ANSWERS) {
+    if (await prisma.conversationMessage.findFirst({ where: { ...mine, type: 'limit' } })) return;
+    const bye = goodbye(texts.join(' '));
+    await prisma.conversationMessage.create({ data: { ...mine, type: 'limit', content: bye } });
+    await send(phone, bye);
+    const lead = await getLead(phone);
+    if (lead && lead.data.crm === 'none') await sendToCrm(phone, lead.id, lead.data, false);
+    return;
+  }
+
+  const result = await chat(phone, texts.join('\n').slice(0, 1500));
   if (result.silent) return;
   if (await humanHandled(phone)) return; // someone from the team answered meanwhile
   await send(phone, result.reply);
@@ -226,6 +239,12 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   const c = result.card;
   const complete = result.status === 'non_eligible' || (result.status !== 'en_cours' && !!c.nom && !!c.ville);
   if (complete && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
+}
+
+function goodbye(text: string): string {
+  if (/[\u0600-\u06FF]/.test(text)) return 'شكرا على اهتمامكم. واحد من المستشارين ديالنا غادي يتصل بيكم باش يجاوبكم على كلشي 🙏';
+  if (/\b(salam|wach|chno|ch7al|bghit|dyal|kayn|3la|wla)/i.test(text)) return "Chokran 3la l'intérêt dyalkom. Commercial dyalna ghadi y3iyet likom bach yjawbkom 3la kolchi 🙏";
+  return "Merci pour votre intérêt. Un commercial va vous appeler pour répondre à toutes vos questions 🙏";
 }
 
 /** A message sent from the business phone: our own echo, or a colleague who takes over. */
