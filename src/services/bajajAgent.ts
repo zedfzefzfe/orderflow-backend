@@ -135,6 +135,9 @@ export function leadStatus(c: Card): LeadStatus {
 // stored but never sent to the model, so they cost nothing. Only a clear "cash"
 // answer opens it again.
 const CLOSED = 'closed';
+// A captured lead is DONE: the agent took its name, city and payment and handed it to a
+// commercial. The conversation never reopens, so the agent stops replying to anything after.
+const DONE = 'done';
 const WANTS_CASH = /\bcash\b|comptant|kach|esp[eè]ces|كاش|نقد/i;
 
 /** Splits the visible reply from the internal card. The card never reaches the client. */
@@ -320,8 +323,13 @@ async function answer(phone: string) {
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
 
   const status = leadStatus(card);
+  // Captured = eligible (cash or accepted credit) AND it gave its name and city. Once
+  // captured, the conversation is DONE: a commercial takes over and the agent goes silent.
+  // A credit-refused lead is CLOSED instead (it reopens only if the client says "cash").
+  const captured = (status === 'hot' || status === 'a_verifier') && !!card.nom && !!card.ville;
+  const type = status === 'non_eligible' ? CLOSED : captured ? DONE : 'text';
   const saved = await prisma.conversationMessage.create({
-    data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: status === 'non_eligible' ? CLOSED : 'text', content: reply },
+    data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type, content: reply },
   });
   return {
     silent: false as const,
@@ -329,7 +337,7 @@ async function answer(phone: string) {
     reply,
     card,
     status,
-    closed: status === 'non_eligible',
+    closed: type !== 'text',
     model: MODEL,
     usage: response.usage as Usage,
     costUsd: costUsd(response.usage as Usage),
@@ -345,6 +353,7 @@ export async function chat(phone: string, message: string) {
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
     orderBy: { createdAt: 'desc' },
   });
+  if (lastReply?.type === DONE) return { closed: true as const, silent: true as const };
   if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true as const, silent: true as const };
   try {
     return await answer(phone);
