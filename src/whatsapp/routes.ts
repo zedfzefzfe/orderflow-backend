@@ -7,6 +7,7 @@ import { evolutionProvider, instanceNameFor } from './evolutionProvider.js';
 import { stripForMatch } from '../utils/triggerMatch.js';
 import { generateCloserReply } from '../services/closerAgent.js';
 import { transcribeAudioBase64 } from '../services/transcription.js';
+import { handleBajajWebhook, isBajajInstance } from '../services/bajajLive.js';
 
 // ── Image upload config ───────────────────────────────────────────────────────
 
@@ -742,6 +743,13 @@ router.post('/webhook/:instanceName', async (req: Request, res: Response) => {
 
   const { instanceName } = req.params;
   const payload = req.body as Record<string, unknown>;
+
+  // The Bajaj number has its own agent and rules (ad leads only). Its messages never
+  // reach the flows below; connection updates still do.
+  if (/^messages[._]upsert$/i.test(String(payload?.event ?? '')) && await isBajajInstance(instanceName).catch(() => false)) {
+    handleBajajWebhook(payload).catch((err) => console.error('[bajaj-live] webhook:', err));
+    return;
+  }
 
   // Log the full raw payload so we can debug Evolution format mismatches in Railway
   console.log('[webhook-incoming]', instanceName, JSON.stringify(payload).slice(0, 800));

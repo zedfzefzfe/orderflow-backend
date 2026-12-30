@@ -3,6 +3,7 @@ import { Router, Response } from 'express';
 import {
   addLesson, chat, getTraining, removeLesson, retry, savePrompt,
 } from '../services/bajajAgent.js';
+import { liveState, setLive } from '../services/bajajLive.js';
 
 // Test + training API for the Bajaj agent. Nothing here sends a WhatsApp message.
 // Opened with a private link: the page sends the key it holds, and only the key's
@@ -74,6 +75,20 @@ router.post('/retry', async (req, res) => {
   const phone = testPhone(req.body?.conversationId);
   if (!phone) { res.status(400).json({ error: 'conversationId est obligatoire.' }); return; }
   try { res.json(await retry(phone)); } catch (err) { fail(res, 'retry', err); }
+});
+
+// ── WhatsApp connection ──────────────────────────────────────────────────────
+
+router.get('/live', async (_req, res) => {
+  try { res.json(await liveState()); } catch (err) { fail(res, 'live', err); }
+});
+
+router.put('/live', async (req, res) => {
+  const { mode, testPhones } = req.body as { mode?: unknown; testPhones?: unknown };
+  const phones = Array.isArray(testPhones) ? testPhones.map(String).map((p) => p.trim()).filter(Boolean) : [];
+  if (mode !== 'off' && mode !== 'test' && mode !== 'on') { res.status(400).json({ error: 'Mode inconnu.' }); return; }
+  if (phones.length > 10 || phones.some((p) => p.replace(/\D/g, '').length < 9)) { res.status(400).json({ error: 'Numéro de test incorrect.' }); return; }
+  try { res.json(await setLive(mode, phones)); } catch (err) { fail(res, 'live', err); }
 });
 
 export default router;

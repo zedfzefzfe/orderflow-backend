@@ -111,9 +111,10 @@ export interface Lesson {
   createdAt: string;
 }
 
-interface AgentConfig {
+export interface AgentConfig {
   closerPrompt?: string | null;
   lessons?: Lesson[];
+  live?: { mode: 'off' | 'test' | 'on'; testPhones: string[]; shopId?: string };
 }
 
 const CARD_KEYS = ['modele', 'paiement', 'situation', 'permis', 'delai', 'nom', 'ville', 'telephone'] as const;
@@ -176,7 +177,7 @@ Le patron a corrigé ces réponses. Retiens l'idée et le ton, et applique-les a
 
 // ── Config (prompt + corrections) ─────────────────────────────────────────────
 
-async function readConfig(): Promise<AgentConfig> {
+export async function readConfig(): Promise<AgentConfig> {
   const row = await prisma.business.upsert({
     where: { id: BAJAJ_BUSINESS_ID },
     update: {},
@@ -185,7 +186,7 @@ async function readConfig(): Promise<AgentConfig> {
   return (row.whatsappFlowConfig ?? {}) as unknown as AgentConfig;
 }
 
-async function writeConfig(cfg: AgentConfig): Promise<void> {
+export async function writeConfig(cfg: AgentConfig): Promise<void> {
   await prisma.business.update({
     where: { id: BAJAJ_BUSINESS_ID },
     data: { whatsappFlowConfig: JSON.parse(JSON.stringify(cfg)) },
@@ -243,7 +244,7 @@ export async function addLesson(messageId: string, good: string) {
 /** Newest messages, oldest first, merged so roles alternate and the first is the client's. */
 async function loadHistory(phone: string) {
   const rows = await prisma.conversationMessage.findMany({
-    where: { businessId: BAJAJ_BUSINESS_ID, phone },
+    where: { businessId: BAJAJ_BUSINESS_ID, phone, role: { in: ['user', 'assistant'] } },
     orderBy: { createdAt: 'desc' },
     take: HISTORY_LIMIT,
   });
@@ -323,6 +324,7 @@ async function answer(phone: string) {
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: status === 'non_eligible' ? CLOSED : 'text', content: reply },
   });
   return {
+    silent: false as const,
     messageId: saved.id,
     reply,
     card,
@@ -343,7 +345,7 @@ export async function chat(phone: string, message: string) {
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
     orderBy: { createdAt: 'desc' },
   });
-  if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true, silent: true };
+  if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true as const, silent: true as const };
   try {
     return await answer(phone);
   } catch (err) {
