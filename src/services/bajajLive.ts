@@ -12,23 +12,24 @@ import { transcribeAudioBase64 } from './transcription.js';
 import { BAJAJ_BUSINESS_ID, Card, LeadStatus, chat, readConfig, writeConfig } from './bajajAgent.js';
 
 // The number is linked with OrderFlow's own QR code, from an OrderFlow account whose
-// shop is called "Bajaj Maroc". The first such account to receive a message is
+// shop is called "Bajaj" or "Bajaj Maroc". The first such account to receive a message is
 // remembered, so nobody can take the agent over by signing up with the same name.
-const SHOP_NAME = 'bajaj maroc';
-const instances = new Map<string, boolean>();
+const SHOP_NAMES = ['bajaj', 'bajaj maroc'];
+const instances = new Map<string, { mine: boolean; at: number }>();
 
 export async function isBajajInstance(instanceName: string): Promise<boolean> {
   const known = instances.get(instanceName);
-  if (known !== undefined) return known;
+  // "No" is only remembered for a minute: the shop can be renamed later.
+  if (known && (known.mine || Date.now() - known.at < 60_000)) return known.mine;
   const shop = await prisma.business.findFirst({ where: { whatsappInstanceName: instanceName } });
   if (!shop) return false; // not saved yet: ask again next time
   let mine = false;
-  if (plain(shop.name) === SHOP_NAME) {
+  if (SHOP_NAMES.includes(plain(shop.name))) {
     const cfg = await readConfig();
     if (!cfg.live?.shopId) await writeConfig({ ...cfg, live: { mode: 'test', testPhones: [], ...cfg.live, shopId: shop.id } });
     mine = (cfg.live?.shopId ?? shop.id) === shop.id;
   }
-  instances.set(instanceName, mine);
+  instances.set(instanceName, { mine, at: Date.now() });
   return mine;
 }
 
@@ -356,7 +357,7 @@ export async function liveState() {
   const [shop, leads] = await Promise.all([
     live?.shopId
       ? prisma.business.findUnique({ where: { id: live.shopId } })
-      : prisma.business.findFirst({ where: { name: { equals: SHOP_NAME, mode: 'insensitive' }, whatsappInstanceName: { not: null } } }),
+      : prisma.business.findFirst({ where: { name: { in: SHOP_NAMES, mode: 'insensitive' }, whatsappInstanceName: { not: null } } }),
     prisma.conversationMessage.count({ where: { businessId: BAJAJ_BUSINESS_ID, role: 'system', type: 'ad' } }),
   ]);
   return { linked: !!shop, connected: !!shop?.whatsappConnected, mode: live?.mode ?? 'test', testPhones: live?.testPhones ?? [], leads };
