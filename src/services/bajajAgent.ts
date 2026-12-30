@@ -131,14 +131,11 @@ export function leadStatus(c: Card): LeadStatus {
   return 'hot';
 }
 
-// Once a lead is refused for credit the conversation is closed: later messages are
-// stored but never sent to the model, so they cost nothing. Only a clear "cash"
-// answer opens it again.
+// A finished conversation is never answered again: later messages are stored but never sent
+// to the model, so they cost nothing. CLOSED = a credit lead that is not eligible (not worth
+// more time or money — no reopen). DONE = a captured lead (name, city, payment) now with a commercial.
 const CLOSED = 'closed';
-// A captured lead is DONE: the agent took its name, city and payment and handed it to a
-// commercial. The conversation never reopens, so the agent stops replying to anything after.
 const DONE = 'done';
-const WANTS_CASH = /\bcash\b|comptant|kach|esp[eè]ces|كاش|نقد/i;
 
 /** Splits the visible reply from the internal card. The card never reaches the client. */
 export function parseReply(raw: string): { reply: string; card: Card } {
@@ -353,8 +350,8 @@ export async function chat(phone: string, message: string) {
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
     orderBy: { createdAt: 'desc' },
   });
-  if (lastReply?.type === DONE) return { closed: true as const, silent: true as const };
-  if (lastReply?.type === CLOSED && !WANTS_CASH.test(message)) return { closed: true as const, silent: true as const };
+  // Captured (done) or credit-refused (closed) → finished: never reply again, whatever they send.
+  if (lastReply?.type === DONE || lastReply?.type === CLOSED) return { closed: true as const, silent: true as const };
   try {
     return await answer(phone);
   } catch (err) {
