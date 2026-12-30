@@ -1,22 +1,22 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Router, Response } from 'express';
-import { requireAuth, AuthenticatedRequest } from '../middleware/auth.js';
 import {
   addLesson, chat, getTraining, removeLesson, retry, savePrompt,
 } from '../services/bajajAgent.js';
 
 // Test + training API for the Bajaj agent. Nothing here sends a WhatsApp message.
-// Admin login only: these routes spend API credit and change what the agent will
-// say to real clients once it is live.
+// Opened with a private link: the page sends the key it holds, and only the key's
+// SHA-256 is kept here (this repo is public). To change the link, make a new key
+// and put its hash in BAJAJ_AGENT_KEY_SHA256 (Railway) or below.
+const KEY_SHA256 = process.env.BAJAJ_AGENT_KEY_SHA256 || 'cb904c22a2f586f179dc7877c366a8c7b5dedbe14f66e09ed01882d6da07da6c';
+
 const router = Router();
 
-router.use(requireAuth, (req: AuthenticatedRequest, res, next) => {
-  const admin = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-  if (!admin) {
-    res.status(403).json({ error: 'ADMIN_EMAIL manque dans les variables Railway du backend.' });
-    return;
-  }
-  if (req.user!.email.toLowerCase() !== admin) {
-    res.status(403).json({ error: "Ce compte n'est pas le compte admin." });
+router.use((req, res, next) => {
+  const given = createHash('sha256').update(req.header('x-agent-key') ?? '').digest();
+  const expected = Buffer.from(KEY_SHA256, 'hex');
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    res.status(401).json({ error: 'Lien privé incorrect.' });
     return;
   }
   next();
