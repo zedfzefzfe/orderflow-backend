@@ -41,7 +41,7 @@ async function shopId(): Promise<string | null> {
 async function send(phone: string, text: string) {
   const id = await shopId();
   if (!id) throw new Error('no WhatsApp number linked');
-  const parts = bubbles(text);
+  const parts = outgoing(text);
   for (let i = 0; i < parts.length; i++) {
     if (i > 0) await new Promise((r) => setTimeout(r, BUBBLE_MS + Math.random() * BUBBLE_MS));
     await evolutionProvider.sendText(id, phone, parts[i], { force: true });
@@ -52,6 +52,9 @@ type Json = Record<string, unknown>;
 type Mode = 'off' | 'test' | 'on';
 
 const GROUP_MS = Number(process.env.BAJAJ_GROUP_MS || 7_000); // several quick messages → one answer
+// The ad writes the first message itself, in French. Wait a little for the client's own
+// words, so the welcome goes out once and in the client's language.
+const AD_WAIT_MS = Number(process.env.BAJAJ_AD_WAIT_MS || 20_000);
 const BUBBLE_MS = Number(process.env.BAJAJ_BUBBLE_MS || 1_500); // 1.5 to 3 s between two messages
 const STALE_MS = 60 * 60_000;       // no reply for 1 h → the unfinished lead goes to the CRM
 const MAX_ANSWERS = 15;             // then a salesperson takes over: caps what one chatty client can cost
@@ -66,6 +69,23 @@ const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur la Pulsar N250",
   "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
 ].map(plain);
+const isAdText = (text: string) => AD_TEXTS.includes(plain(text));
+
+// Arabic runs right to left, so a phone shows "36 000 DH" as "DH 000 36". Prices and
+// measures are wrapped in two invisible marks that keep them in reading order.
+const LTR = '\u2066', END = '\u2069', NBSP = '\u00A0', RTL_LINE = '\u200F';
+const MARKS = /[\u2066\u2069\u200F]/g;
+
+export function keepNumbers(text: string): string {
+  if (!/[\u0600-\u06FF]/.test(text)) return text;
+  const start = /^[^\u0600-\u06FFA-Za-z]*[A-Za-z]/.test(text) ? RTL_LINE : ''; // starts with "N250"
+  return start + text
+    .replace(/(?<!\d)(\d{1,3})[ .\u00A0\u202F]?(\d{3})\s*(?:DHS?|MAD|درهم)(?![A-Za-z])/gi, `${LTR}$1${NBSP}$2${NBSP}DH${END}`)
+    .replace(/(?<![\w.,])\d+(?:[.,]\d+)?\s?(?:km\/h|km|cc|ch|Nm|kg|L|%)(?![A-Za-z])/g, (m) => LTR + m.replace(/\s/g, NBSP) + END);
+}
+
+/** The exact messages that leave for WhatsApp. */
+const outgoing = (reply: string) => bubbles(reply).map(keepNumbers);
 
 /** Like a person typing, in 1 to 3 messages: the value, the price, then the question. */
 export function bubbles(reply: string): string[] {
@@ -159,6 +179,7 @@ async function humanHandled(phone: string): Promise<boolean> {
 const seen = new Set<string>();
 const pending = new Map<string, { items: { text: string; audioKey?: Json; mime?: string }[]; timer: NodeJS.Timeout }>();
 const running = new Map<string, Promise<void>>();
+const received = new Map<string, number>(); // messages per client, to spot one that arrives during an answer
 
 export async function handleBajajWebhook(payload: Json): Promise<void> {
   const event = String(payload.event ?? '').toLowerCase().replace('_', '.');
@@ -210,24 +231,27 @@ async function handleMessage(data: Json): Promise<void> {
     console.log(`[bajaj-live] new ad lead (${ad?.id ?? 'text match / test phone'})`);
   }
 
+  received.set(phone, (received.get(phone) ?? 0) + 1);
   const wait = pending.get(phone);
   if (wait) clearTimeout(wait.timer);
   const items = [...(wait?.items ?? []), { text, audioKey: !text && audio ? key : undefined, mime: str(audio?.mimetype) ?? undefined }];
-  pending.set(phone, { items, timer: setTimeout(() => flush(phone), GROUP_MS) });
+  const delay = items.every((i) => isAdText(i.text)) ? AD_WAIT_MS : GROUP_MS;
+  pending.set(phone, { items, timer: setTimeout(() => flush(phone), delay) });
 }
 
 function flush(phone: string) {
   const items = pending.get(phone)?.items ?? [];
+  const upTo = received.get(phone);
   pending.delete(phone);
   // One answer at a time per client.
   const next = (running.get(phone) ?? Promise.resolve())
-    .then(() => respond(phone, items))
+    .then(() => respond(phone, items, upTo))
     .catch((err) => console.error('[bajaj-live] reply failed:', err))
     .finally(() => { if (running.get(phone) === next) running.delete(phone); });
   running.set(phone, next);
 }
 
-async function respond(phone: string, items: { text: string; audioKey?: Json; mime?: string }[]) {
+async function respond(phone: string, items: { text: string; audioKey?: Json; mime?: string }[], upTo?: number) {
   if (await humanHandled(phone)) return;
   const texts: string[] = [];
   for (const it of items) {
@@ -258,6 +282,12 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   const result = await chat(phone, texts.join('\n').slice(0, 1500));
   if (result.silent) return;
   if (await humanHandled(phone)) return; // someone from the team answered meanwhile
+  if (texts.every(isAdText) && received.get(phone) !== upTo) {
+    // The client wrote while the answer to the ad text was being prepared: forget that
+    // answer, the next one covers both messages in the client's language.
+    await prisma.conversationMessage.delete({ where: { id: result.messageId } });
+    return;
+  }
   await send(phone, result.reply);
 
   const lead = await getLead(phone);
@@ -276,13 +306,13 @@ function goodbye(text: string): string {
 /** A message sent from the business phone: our own echo, or a colleague who takes over. */
 async function handleOutgoing(phone: string, text: string) {
   if (!(await getLead(phone))) return;
-  const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const norm = (s: string) => s.replace(MARKS, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const recent = await prisma.conversationMessage.findMany({
     where: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' },
     orderBy: { createdAt: 'desc' },
     take: 10,
   });
-  if (text && recent.some((m) => [m.content, ...bubbles(m.content)].some((part) => norm(part) === norm(text)))) return;
+  if (text && recent.some((m) => [m.content, ...bubbles(m.content), ...outgoing(m.content)].some((part) => norm(part) === norm(text)))) return;
   // Meta's automatic ad welcome leaves from the business number; never a colleague.
   if (WELCOMES.some((w) => plain(text).includes(w))) return;
   // A message from the business number before the agent has even replied is that
