@@ -244,14 +244,14 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   }
 
   const mine = { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant' };
-  const answers = await prisma.conversationMessage.count({ where: { ...mine, type: { in: ['text', 'closed'] } } });
+  const answers = await prisma.conversationMessage.count({ where: { ...mine, type: { in: ['text', 'closed', 'done'] } } });
   if (answers >= MAX_ANSWERS) {
     if (await prisma.conversationMessage.findFirst({ where: { ...mine, type: 'limit' } })) return;
     const bye = goodbye(texts.join(' '));
     await prisma.conversationMessage.create({ data: { ...mine, type: 'limit', content: bye } });
     await send(phone, bye);
     const lead = await getLead(phone);
-    if (lead && lead.data.crm === 'none') await sendToCrm(phone, lead.id, lead.data, false);
+    if (lead && lead.data.crm !== 'full' && qualified(lead.data)) await sendToCrm(phone, lead.id, lead.data, true);
     return;
   }
 
@@ -264,9 +264,7 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   if (!lead) return;
   const data: Lead = { ...lead.data, card: result.card, status: result.status };
   await saveLead(lead.id, data);
-  const c = result.card;
-  const complete = result.status === 'non_eligible' || (result.status !== 'en_cours' && !!c.nom && !!c.ville);
-  if (complete && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
+  if (qualified(data) && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
 }
 
 function goodbye(text: string): string {
@@ -338,6 +336,12 @@ export function crmRow(phone: string, d: Lead, complete: boolean) {
   };
 }
 
+// A WhatsApp lead reaches the CRM only once it is real and qualified: it gave its name
+// and city AND it is eligible (cash, or credit with an accepted situation). Incomplete
+// conversations and credit-refused leads are never pushed — they would only clutter the CRM.
+const qualified = (d: Lead) =>
+  (d.status === 'hot' || d.status === 'a_verifier') && !!d.card?.nom && !!d.card?.ville;
+
 async function sendToCrm(phone: string, id: string, data: Lead, complete: boolean) {
   try {
     const res = await fetch(CRM_URL, {
@@ -365,8 +369,7 @@ export async function sweepLeads(now = Date.now()) {
       orderBy: { createdAt: 'desc' },
     });
     if (now - (last ?? row).createdAt.getTime() < STALE_MS) continue;
-    const c = data.card;
-    await sendToCrm(row.phone, row.id, data, data.status === 'non_eligible' || (data.status !== 'en_cours' && !!c?.nom && !!c?.ville));
+    if (qualified(data)) await sendToCrm(row.phone, row.id, data, true);
   }
 }
 setInterval(() => { sweepLeads().catch((err) => console.error('[bajaj-live] sweep:', err)); }, 10 * 60_000).unref();
