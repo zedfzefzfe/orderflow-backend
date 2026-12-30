@@ -21,6 +21,7 @@ import whatsappRoutes from './whatsapp/routes.js';
 import authRoutes from './routes/auth.js';
 import publicRoutes from './routes/public.js';
 import closerRoutes from './routes/closer.js';
+import bajajAgentRoutes from './routes/bajajAgent.js';
 import { sendAllWeeklyReports } from './services/weeklyReport.js';
 import { prisma } from './lib/prisma.js';
 import './cron/deliveryReminders.js';
@@ -61,6 +62,7 @@ app.use('/api/automations', automationRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/public', publicRoutes);
 app.use('/api/closer', closerRoutes);
+app.use('/api/bajaj-agent', bajajAgentRoutes);
 
 // 404 handler
 app.use((_req, res) => {
