@@ -64,10 +64,23 @@ const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
 ].map(plain);
 
-/** Like a person typing: the answer first, then the question in its own message. */
+/** Like a person typing, in 1 to 3 messages: the value, the price, then the question. */
 export function bubbles(reply: string): string[] {
   const m = reply.trim().match(/^([\s\S]*(?:[.!?؟…]|\p{Extended_Pictographic}\uFE0F?))\s+([^\n]+[?؟](?:\s*\p{Extended_Pictographic}\uFE0F?)?)$/u);
-  return m ? [m[1].trim(), m[2].trim()] : [reply.trim()];
+  const answer = m ? m[1].trim() : reply.trim(), out = [answer];
+  const s = answer.split(/(?<=[.!?؟…])\s+/);
+  if (answer.length > 120 && s.length > 1) {
+    const price = s.findIndex((x, i) => i > 0 && /\d\s*(DH|dirhams?|درهم)/i.test(x));
+    let cut = price;
+    if (cut < 0) { // no price: cut near the middle
+      let len = 0;
+      cut = s.findIndex((x) => (len += x.length) >= answer.length / 2) + 1;
+      if (cut < 1 || cut >= s.length) cut = s.length - 1;
+    }
+    out.splice(0, 1, s.slice(0, cut).join(' '), s.slice(cut).join(' '));
+  }
+  if (m) out.push(m[2].trim());
+  return out;
 }
 
 interface Lead {
