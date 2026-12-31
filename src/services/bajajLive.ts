@@ -222,6 +222,8 @@ const seen = new Set<string>();
 const pending = new Map<string, { items: { text: string; audioKey?: Json; mime?: string }[]; timer: NodeJS.Timeout }>();
 const running = new Map<string, Promise<void>>();
 const received = new Map<string, number>(); // messages per client, to spot one that arrives during an answer
+const postponed = new Map<string, number>(); // answers dropped in a row, so someone who never stops writing still gets one
+const MAX_POSTPONED = 2;
 
 export async function handleBajajWebhook(payload: Json): Promise<void> {
   const event = String(payload.event ?? '').toLowerCase().replace('_', '.');
@@ -326,12 +328,14 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   const result = await chat(phone, texts.join('\n').slice(0, 1500));
   if (result.silent) return;
   if (await humanHandled(phone)) return; // someone from the team answered meanwhile
-  if (texts.every(isAdText) && received.get(phone) !== upTo) {
-    // The client wrote while the answer to the ad text was being prepared: forget that
-    // answer, the next one covers both messages in the client's language.
+  if (received.get(phone) !== upTo && (postponed.get(phone) ?? 0) < MAX_POSTPONED) {
+    // The client wrote again while this answer was being prepared: forget it, the next one
+    // covers all his messages. Otherwise he gets two answers asking for the same thing.
+    postponed.set(phone, (postponed.get(phone) ?? 0) + 1);
     await prisma.conversationMessage.delete({ where: { id: result.messageId } });
     return;
   }
+  postponed.delete(phone);
   if (result.photos.length) await sendPhotos(phone, result.photos);
   await send(phone, result.reply);
 
