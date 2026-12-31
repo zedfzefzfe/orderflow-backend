@@ -10,7 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { prisma } from '../lib/prisma.js';
 import { evolutionProvider } from '../whatsapp/evolutionProvider.js';
 import { transcribeAudioBase64 } from './transcription.js';
-import { BAJAJ_BUSINESS_ID, Card, LeadStatus, PhotoModel, chat, readConfig, writeConfig } from './bajajAgent.js';
+import { BAJAJ_BUSINESS_ID, Card, LeadStatus, PhotoModel, chat, gavePhone, isHidden, readConfig, writeConfig } from './bajajAgent.js';
 
 // The number is linked with OrderFlow's own QR code, from an OrderFlow account whose
 // shop is called "Bajaj" or "Bajaj Maroc". The first such account to receive a message is
@@ -226,9 +226,11 @@ export async function handleBajajWebhook(payload: Json): Promise<void> {
 async function handleMessage(data: Json): Promise<void> {
   const key = obj(data.key);
   // Contacts hidden behind a privacy id (@lid) carry their real number next to it.
-  const jid = [key.remoteJid, key.remoteJidAlt, key.senderPn].map((v) => String(v ?? '')).find((v) => v.endsWith('@s.whatsapp.net'));
+  // Clients with a WhatsApp username have no number at all: their private id is then the address.
+  const jids = [key.remoteJid, key.remoteJidAlt, key.senderPn].map((v) => String(v ?? ''));
+  const jid = jids.find((v) => v.endsWith('@s.whatsapp.net')) ?? jids.find((v) => v.endsWith('@lid'));
   if (!jid || String(key.remoteJid).endsWith('@g.us')) return;
-  const phone = jid.split('@')[0].split(':')[0];
+  const phone = jid.split('@')[0].split(':')[0] + (jid.endsWith('@lid') ? '@lid' : '');
 
   const id = String(key.id ?? '');
   if (id) {
@@ -250,7 +252,7 @@ async function handleMessage(data: Json): Promise<void> {
   const { live } = await readConfig();
   const mode: Mode = live?.mode ?? 'test';
   if (mode === 'off') return;
-  const isTest = (live?.testPhones ?? []).some((p) => samePhone(p, phone));
+  const isTest = !isHidden(phone) && (live?.testPhones ?? []).some((p) => samePhone(p, phone));
   if (mode === 'test' && !isTest) return;
 
   const ad = findAd(data) ?? (AD_TEXTS.includes(plain(text)) ? { id: null, title: null } : null);
@@ -306,11 +308,11 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   const answers = await prisma.conversationMessage.count({ where: { ...mine, type: { in: ['text', 'closed', 'done'] } } });
   if (answers >= MAX_ANSWERS) {
     if (await prisma.conversationMessage.findFirst({ where: { ...mine, type: 'limit' } })) return;
-    const bye = goodbye(texts.join(' '));
+    const bye = goodbye(texts.join(' '), isHidden(phone));
     await prisma.conversationMessage.create({ data: { ...mine, type: 'limit', content: bye } });
     await send(phone, bye);
     const lead = await getLead(phone);
-    if (lead && lead.data.crm !== 'full' && qualified(lead.data)) await sendToCrm(phone, lead.id, lead.data, true);
+    if (lead && lead.data.crm !== 'full' && qualified(phone, lead.data)) await sendToCrm(phone, lead.id, lead.data, true);
     return;
   }
 
@@ -330,10 +332,15 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   if (!lead) return;
   const data: Lead = { ...lead.data, card: result.card, status: result.status };
   await saveLead(lead.id, data);
-  if (qualified(data) && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
+  if (qualified(phone, data) && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
 }
 
-function goodbye(text: string): string {
+function goodbye(text: string, hidden: boolean): string {
+  if (hidden) { // no number to call
+    if (/[\u0600-\u06FF]/.test(text)) return 'شكرا على اهتمامكم. واحد من المستشارين ديالنا غادي يجاوبكم هنا 🙏';
+    if (/\b(salam|wach|chno|ch7al|bghit|dyal|kayn|3la|wla)/i.test(text)) return "Chokran 3la l'intérêt dyalkom. Commercial dyalna ghadi yjawbkom hna 🙏";
+    return 'Merci pour votre intérêt. Un commercial va vous répondre ici 🙏';
+  }
   if (/[\u0600-\u06FF]/.test(text)) return 'شكرا على اهتمامكم. واحد من المستشارين ديالنا غادي يتصل بيكم باش يجاوبكم على كلشي 🙏';
   if (/\b(salam|wach|chno|ch7al|bghit|dyal|kayn|3la|wla)/i.test(text)) return "Chokran 3la l'intérêt dyalkom. Commercial dyalna ghadi y3iyet likom bach yjawbkom 3la kolchi 🙏";
   return "Merci pour votre intérêt. Un commercial va vous appeler pour répondre à toutes vos questions 🙏";
@@ -375,8 +382,8 @@ const SITUATIONS: Record<string, string> = {
 
 export function crmRow(phone: string, d: Lead, complete: boolean) {
   const c = d.card;
-  const local = phone.startsWith('212') ? '0' + phone.slice(3) : '+' + phone;
-  const given = c?.telephone && c.telephone.replace(/\D/g, '').length >= 9 ? c.telephone : null;
+  const local = isHidden(phone) ? null : phone.startsWith('212') ? '0' + phone.slice(3) : '+' + phone;
+  const given = c?.telephone && gavePhone(c) ? c.telephone : null;
   const paiement = c?.paiement === 'cash' ? 'Au comptant' : c?.paiement === 'credit' ? 'Crédit à 0 %' : null;
   const situation = c?.situation ?? null;
   const facts = [
@@ -396,7 +403,7 @@ export function crmRow(phone: string, d: Lead, complete: boolean) {
     paiement,
     situation_pro: (situation && SITUATIONS[situation]) || null,
     source: 'whatsapp',
-    notes: [head + (facts ? ' · ' + facts : ''), given && !samePhone(given, phone) ? `📱 WhatsApp: ${local}` : ''].filter(Boolean).join('\n'),
+    notes: [head + (facts ? ' · ' + facts : ''), !local ? `📱 WhatsApp : ${d.name ?? 'pseudo'} (numéro caché, donné par le client)` : given && !samePhone(given, phone) ? `📱 WhatsApp: ${local}` : ''].filter(Boolean).join('\n'),
     utm_source: 'whatsapp',
     utm_content: d.adId ?? '',
     utm_term: d.adTitle ?? '',
@@ -406,8 +413,10 @@ export function crmRow(phone: string, d: Lead, complete: boolean) {
 // A WhatsApp lead reaches the CRM only once it is real and qualified: it gave its name
 // and city AND it is eligible (cash, or credit with an accepted situation). Incomplete
 // conversations and credit-refused leads are never pushed — they would only clutter the CRM.
-const qualified = (d: Lead) =>
-  (d.status === 'hot' || d.status === 'a_verifier') && !!d.card?.nom && !!d.card?.ville;
+// When WhatsApp hides the number, the client must have given one too.
+const qualified = (phone: string, d: Lead) =>
+  (d.status === 'hot' || d.status === 'a_verifier') && !!d.card?.nom && !!d.card?.ville
+  && (!isHidden(phone) || gavePhone(d.card));
 
 async function sendToCrm(phone: string, id: string, data: Lead, complete: boolean) {
   try {
@@ -436,7 +445,7 @@ export async function sweepLeads(now = Date.now()) {
       orderBy: { createdAt: 'desc' },
     });
     if (now - (last ?? row).createdAt.getTime() < STALE_MS) continue;
-    if (qualified(data)) await sendToCrm(row.phone, row.id, data, true);
+    if (qualified(row.phone, data)) await sendToCrm(row.phone, row.id, data, true);
   }
 }
 setInterval(() => { sweepLeads().catch((err) => console.error('[bajaj-live] sweep:', err)); }, 10 * 60_000).unref();

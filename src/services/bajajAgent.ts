@@ -275,6 +275,13 @@ async function loadHistory(phone: string) {
 
 type Msg = { role: 'user' | 'assistant'; content: string };
 
+/** A client with a WhatsApp username: we get a private id ("123@lid") instead of the number. */
+export const isHidden = (phone: string) => phone.endsWith('@lid');
+export const gavePhone = (card: Card | null) => (card?.telephone ?? '').replace(/\D/g, '').length >= 9;
+
+const HIDDEN_NUMBER = `# NUMÉRO CACHÉ (passe avant les autres règles)
+Le numéro de ce client est invisible pour nous. Au moment où tu demandes son nom et sa ville, demande aussi son numéro de téléphone, dans le même message et dans sa langue. S'il donne le nom et la ville sans le numéro, demande seulement le numéro : sans lui, le commercial ne peut pas appeler. Ne dis qu'un commercial va appeler qu'une fois le numéro reçu.`;
+
 interface Usage {
   input_tokens?: number;
   output_tokens?: number;
@@ -286,15 +293,18 @@ interface Usage {
 // - the instructions are cached for 1 hour, so re-reading them costs 20x less;
 // - no long hidden thinking before a two-sentence answer.
 // If the API ever refuses these options, the plain call is used instead.
-async function ask(system: string, messages: Msg[]) {
-  const plain = { model: MODEL, max_tokens: 2048, system, messages };
+async function ask(system: string, messages: Msg[], note = '') {
+  const plain = { model: MODEL, max_tokens: 2048, system: note ? `${system}\n\n${note}` : system, messages };
   const thinking = MODEL.startsWith('claude-sonnet-5-5')
     ? { thinking: { type: 'between_tools' } }
     : MODEL.startsWith('claude-haiku-5-5') ? { thinking: { type: 'disabled' } } : {};
   const cheap = {
     ...plain,
     ...thinking,
-    system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+    system: [
+      { type: 'text', text: system, cache_control: { type: 'ephemeral', ttl: '1h' } },
+      ...(note ? [{ type: 'text', text: note }] : []), // after the cached part, which stays the same for everyone
+    ],
   };
   try {
     // The installed SDK is older than these options, hence the cast.
@@ -328,7 +338,7 @@ async function answer(phone: string) {
   const [cfg, messages] = await Promise.all([readConfig(), loadHistory(phone)]);
   if (messages[messages.length - 1]?.role !== 'user') throw new Error('Aucun message client à traiter.');
 
-  const response = await ask(buildSystemPrompt(cfg), messages);
+  const response = await ask(buildSystemPrompt(cfg), messages, isHidden(phone) ? HIDDEN_NUMBER : '');
   const block = response.content.find((b) => b.type === 'text');
   const { reply, card, photos } = parseReply(block?.type === 'text' ? block.text : '');
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
@@ -337,7 +347,9 @@ async function answer(phone: string) {
   // Captured = eligible (cash or accepted credit) AND it gave its name and city. Once
   // captured, the conversation is DONE: a commercial takes over and the agent goes silent.
   // A credit-refused lead is CLOSED instead (it reopens only if the client says "cash").
-  const captured = (status === 'hot' || status === 'a_verifier') && !!card.nom && !!card.ville;
+  // With a hidden number, the client also has to give it: nobody could call him otherwise.
+  const captured = (status === 'hot' || status === 'a_verifier') && !!card.nom && !!card.ville
+    && (!isHidden(phone) || gavePhone(card));
   const type = status === 'non_eligible' ? CLOSED : captured ? DONE : 'text';
   const saved = await prisma.conversationMessage.create({
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type, content: reply },
