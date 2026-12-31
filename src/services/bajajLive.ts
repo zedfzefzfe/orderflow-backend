@@ -104,7 +104,9 @@ const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur la Pulsar N250",
   "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
 ].map(plain);
-const isAdText = (text: string) => AD_TEXTS.includes(plain(text));
+// Facebook writes this one itself when someone taps the WhatsApp button of a post.
+const POST_TEXT = plain('Bonjour ! Puis-je en savoir plus à ce sujet ?');
+const isAdText = (text: string) => AD_TEXTS.includes(plain(text)) || plain(text) === POST_TEXT;
 
 // Arabic runs right to left, so a phone shows "36 000 DH" as "DH 000 36". Prices and
 // measures are wrapped in two invisible marks that keep them in reading order.
@@ -162,7 +164,7 @@ const samePhone = (a: string, b: string) => {
   return x.length === 9 && x === y;
 };
 
-/** The ad a message came from, wherever WhatsApp put the reference; null = not from an ad. */
+/** The ad, or the Facebook/Instagram post with a WhatsApp button, a message came from; null = neither. */
 export function findAd(data: Json): { id: string | null; title: string | null } | null {
   let found: { id: string | null; title: string | null } | null = null;
   const walk = (v: unknown, depth: number) => {
@@ -171,6 +173,11 @@ export function findAd(data: Json): { id: string | null; title: string | null } 
     const ad = obj(o.externalAdReply);
     if (ad.sourceType === 'ad' || str(ad.ctwaClid)) {
       found = { id: str(ad.sourceId), title: str(ad.title) };
+      return;
+    }
+    if (o.entryPointConversionSource === 'post_cta') {
+      // "post-" keeps these leads apart from the paid ads in the CRM.
+      found = { id: `post-${str(ad.sourceId) ?? 'inconnu'}`, title: str(ad.title) };
       return;
     }
     if (/ctwa_ad|fb_ads/i.test(`${o.entryPointConversionSource ?? ''} ${o.conversionSource ?? ''}`)) {
@@ -215,6 +222,8 @@ const seen = new Set<string>();
 const pending = new Map<string, { items: { text: string; audioKey?: Json; mime?: string }[]; timer: NodeJS.Timeout }>();
 const running = new Map<string, Promise<void>>();
 const received = new Map<string, number>(); // messages per client, to spot one that arrives during an answer
+const postponed = new Map<string, number>(); // answers dropped in a row, so someone who never stops writing still gets one
+const MAX_POSTPONED = 2;
 
 export async function handleBajajWebhook(payload: Json): Promise<void> {
   const event = String(payload.event ?? '').toLowerCase().replace('_', '.');
@@ -257,7 +266,7 @@ async function handleMessage(data: Json): Promise<void> {
 
   const ad = findAd(data) ?? (AD_TEXTS.includes(plain(text)) ? { id: null, title: null } : null);
   if (!(await getLead(phone))) {
-    if (!ad && !isTest) return; // not from an ad: stay silent
+    if (!ad && !isTest) return; // not from an ad or a post: stay silent
     const lead: Lead = {
       adId: ad?.id ?? null, adTitle: ad?.title ?? null, name: str(data.pushName),
       test: isTest, card: null, status: 'en_cours', crm: 'none',
@@ -319,12 +328,14 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   const result = await chat(phone, texts.join('\n').slice(0, 1500));
   if (result.silent) return;
   if (await humanHandled(phone)) return; // someone from the team answered meanwhile
-  if (texts.every(isAdText) && received.get(phone) !== upTo) {
-    // The client wrote while the answer to the ad text was being prepared: forget that
-    // answer, the next one covers both messages in the client's language.
+  if (received.get(phone) !== upTo && (postponed.get(phone) ?? 0) < MAX_POSTPONED) {
+    // The client wrote again while this answer was being prepared: forget it, the next one
+    // covers all his messages. Otherwise he gets two answers asking for the same thing.
+    postponed.set(phone, (postponed.get(phone) ?? 0) + 1);
     await prisma.conversationMessage.delete({ where: { id: result.messageId } });
     return;
   }
+  postponed.delete(phone);
   if (result.photos.length) await sendPhotos(phone, result.photos);
   await send(phone, result.reply);
 
