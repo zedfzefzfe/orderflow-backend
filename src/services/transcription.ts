@@ -1,4 +1,9 @@
+import { File as NodeFile } from 'node:buffer';
 import Groq, { toFile } from 'groq-sdk';
+
+// The server runs Node 18, which has File but not as a global. Without it Groq refuses
+// every upload, so no voice note was ever transcribed.
+(globalThis as { File?: unknown }).File ??= NodeFile;
 
 const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || 'v18.0';
 
