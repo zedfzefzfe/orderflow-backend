@@ -104,7 +104,9 @@ const AD_TEXTS = [
   "Bonjour, je veux plus d'informations sur la Pulsar N250",
   "Bonjour, je veux plus d'informations sur la Pulsar NS400Z",
 ].map(plain);
-const isAdText = (text: string) => AD_TEXTS.includes(plain(text));
+// Facebook writes this one itself when someone taps the WhatsApp button of a post.
+const POST_TEXT = plain('Bonjour ! Puis-je en savoir plus à ce sujet ?');
+const isAdText = (text: string) => AD_TEXTS.includes(plain(text)) || plain(text) === POST_TEXT;
 
 // Arabic runs right to left, so a phone shows "36 000 DH" as "DH 000 36". Prices and
 // measures are wrapped in two invisible marks that keep them in reading order.
@@ -162,7 +164,7 @@ const samePhone = (a: string, b: string) => {
   return x.length === 9 && x === y;
 };
 
-/** The ad a message came from, wherever WhatsApp put the reference; null = not from an ad. */
+/** The ad, or the Facebook/Instagram post with a WhatsApp button, a message came from; null = neither. */
 export function findAd(data: Json): { id: string | null; title: string | null } | null {
   let found: { id: string | null; title: string | null } | null = null;
   const walk = (v: unknown, depth: number) => {
@@ -171,6 +173,11 @@ export function findAd(data: Json): { id: string | null; title: string | null } 
     const ad = obj(o.externalAdReply);
     if (ad.sourceType === 'ad' || str(ad.ctwaClid)) {
       found = { id: str(ad.sourceId), title: str(ad.title) };
+      return;
+    }
+    if (o.entryPointConversionSource === 'post_cta') {
+      // "post-" keeps these leads apart from the paid ads in the CRM.
+      found = { id: `post-${str(ad.sourceId) ?? 'inconnu'}`, title: str(ad.title) };
       return;
     }
     if (/ctwa_ad|fb_ads/i.test(`${o.entryPointConversionSource ?? ''} ${o.conversionSource ?? ''}`)) {
@@ -257,7 +264,7 @@ async function handleMessage(data: Json): Promise<void> {
 
   const ad = findAd(data) ?? (AD_TEXTS.includes(plain(text)) ? { id: null, title: null } : null);
   if (!(await getLead(phone))) {
-    if (!ad && !isTest) return; // not from an ad: stay silent
+    if (!ad && !isTest) return; // not from an ad or a post: stay silent
     const lead: Lead = {
       adId: ad?.id ?? null, adTitle: ad?.title ?? null, name: str(data.pushName),
       test: isTest, card: null, status: 'en_cours', crm: 'none',
