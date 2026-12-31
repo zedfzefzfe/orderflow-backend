@@ -394,8 +394,11 @@ function closerReplyAllowed(phone: string): boolean {
 async function isHumanHandled(businessId: string, phone: string): Promise<boolean> {
   const hours = Number(process.env.CLOSER_HANDOFF_HOURS || '0');
   const createdAt = hours > 0 ? { gte: new Date(Date.now() - hours * 3_600_000) } : undefined;
+  // 'human'   = a teammate typed by hand.  'handoff' = the agent finished its job
+  // ([[DONE]]: measures taken / RDV booked) and stepped back on its own. Either one
+  // keeps the agent silent on this conversation.
   const count = await prisma.conversationMessage.count({
-    where: { businessId, phone, type: 'human', ...(createdAt ? { createdAt } : {}) },
+    where: { businessId, phone, type: { in: ['human', 'handoff'] }, ...(createdAt ? { createdAt } : {}) },
   });
   return count > 0;
 }
@@ -403,7 +406,7 @@ async function isHumanHandled(businessId: string, phone: string): Promise<boolea
 // Normalize a bubble for echo-matching: drop our control markers, collapse
 // whitespace, lowercase. Used to tell the agent's own echo apart from a human.
 function normalizeEcho(s: string): string {
-  return s.replace(/\[\[SPLIT\]\]|\[\[PHOTOS\]\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  return s.replace(/\[\[SPLIT\]\]|\[\[PHOTOS\]\]|\[\[DONE\]\]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 // Handles a business-side (fromMe) message for a closer business. The agent
@@ -524,6 +527,15 @@ function handleCloserInbound(
             }
           }
           console.log(`[closer] replied to ${senderPhone} in ${parts.length} msg + ${result.photoUrls?.length || 0} photo — ${result.usage.input}in/${result.usage.output}out (${result.model})`);
+        }
+        // The agent signalled [[DONE]] — its job is finished (devis announced or
+        // RDV booked + contact taken). Drop a 'handoff' sentinel so isHumanHandled
+        // keeps it silent from here on; the team sends the devis / confirms by hand.
+        if (result.done) {
+          await prisma.conversationMessage.create({
+            data: { businessId, phone: senderPhone, role: 'assistant', type: 'handoff', content: '[[auto-handoff: devis/RDV done]]' },
+          });
+          console.log(`[closer] ${senderPhone} — agent finished (DONE), handing off to the team, staying silent now`);
         }
       } catch (err) {
         console.error(`[closer] error for ${senderPhone}:`, err);
