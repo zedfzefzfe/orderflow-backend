@@ -312,6 +312,77 @@ export const gavePhone = (card: Card | null) => (card?.telephone ?? '').replace(
 const HIDDEN_NUMBER = `# NUMÉRO CACHÉ (passe avant les autres règles)
 Le numéro de ce client est invisible pour nous. Au moment où tu demandes son nom et sa ville, demande aussi son numéro de téléphone, dans le même message et dans sa langue. S'il donne le nom et la ville sans le numéro, demande seulement le numéro : sans lui, le commercial ne peut pas appeler. Ne dis qu'un commercial va appeler qu'une fois le numéro reçu.`;
 
+/** What someone typed in the website's test-ride form. */
+export interface SiteLead {
+  nom: string | null; modele: string | null; ville: string | null; telephone: string | null;
+  paiement: 'cash' | 'credit' | null; // null: the page was opened before the website sent it
+}
+
+/** The message the website writes when someone finishes the form and taps WhatsApp:
+ *  "Bonjour, je suis Karim. Je suis intéressé(e) par la Pulsar NS 400Z. Ville : Marrakech. Paiement : Au comptant. 📞 0708933778."
+ *  Any other message gives null. */
+export function siteLead(text: string): SiteLead | null {
+  const at = text.search(/Je suis intéressé\(e\) par la /i);
+  if (at === -1) return null;
+  const after = text.slice(at);
+  const pay = after.match(/Paiement : ([^.\n]+)/i)?.[1] ?? '';
+  return {
+    nom: text.slice(0, at).match(/je suis (.+?)\.\s*$/i)?.[1].trim() ?? null,
+    modele: after.match(/par la (?:Pulsar )?(N125|N250|RS200|NS ?400Z)/i)?.[1].toUpperCase().replace(' ', '') ?? null,
+    ville: after.match(/Ville : (.+?)\.(?:\s|$)/i)?.[1].trim() ?? null,
+    telephone: after.match(/\+?\d[\d .-]{7,}\d/)?.[0].replace(/[^\d+]/g, '') ?? null,
+    paiement: /comptant/i.test(pay) ? 'cash' : /cr[ée]dit/i.test(pay) ? 'credit' : null,
+  };
+}
+
+// The website's message with nothing added by the client.
+const SITE_ONLY = /^Bonjour(, je suis .+?)?\.\s*Je suis intéressé\(e\) par la [^.]+\.(\s*Ville : .+?\.)?(\s*Paiement : [^.]+\.)?([^\p{L}\d]*\+?\d[\d .-]*)?\s*$/iu;
+
+/** The name as typed in the form, capitalised; empty when it is clearly not a name. */
+function siteName(s: SiteLead): string {
+  const nom = (s.nom ?? '').replace(/\s+/g, ' ');
+  if (nom.length > 40 || !/^[\p{L}\p{M}' ’.-]{2,}$/u.test(nom)) return '';
+  return nom.toLowerCase().replace(/(^|[ '’-])(\p{L})/gu, (_, gap, letter) => gap + letter.toUpperCase());
+}
+
+/** First message to a website lead: always the same words, and it costs nothing. */
+function siteWelcome(s: SiteLead): string {
+  const nom = siteName(s) && ` ${siteName(s)}`;
+  if (/[\u0600-\u06FF]/.test(nom)) {
+    const moto = s.modele ? ` على Pulsar ${s.modele}` : '';
+    const debut = `السلام${nom}، مرحبا بيك فـ Bajaj Maroc 👋`;
+    if (s.paiement === 'cash') return `${debut} توصلنا بالطلب ديالك${moto}. ${SITE_END.ar}`;
+    if (s.paiement === 'credit') return `${debut} توصلنا بطلب التقسيط 0 % ديالك${moto}. باش نكملو معاك الإجراءات، ممكن تأكد ليا الوضعية المهنية ديالك: موظف كتر من عام، مقاول ذاتي، ولا عندك شركة؟`;
+    return `${debut} توصلنا بالطلب ديالك${moto}. باش نكملو معاك الإجراءات، بغيتيها كاش ولا بالتقسيط 0 %؟`;
+  }
+  const moto = s.modele ? ` pour la Pulsar ${s.modele}` : '';
+  const debut = `Bonjour${nom}, mer7ba bik f Bajaj Maroc 👋 On a bien reçu votre demande`;
+  if (s.paiement === 'cash') return `${debut}${moto}. ${SITE_END.fr}`;
+  if (s.paiement === 'credit') return `${debut} de crédit${moto}. Bach nkemlou m3ak la procédure, momkin tconfirmer liya la situation professionnelle dyalek : mowaddaf kter mn 3am, auto-entrepreneur, wla 3ndek charika ?`;
+  return `${debut}${moto}. Bach nkemlou m3ak la procédure, bghitiha cash wla b crédit 0 % ?`;
+}
+
+/** Said once everything is confirmed. The photos of the bike follow. */
+const SITE_END = {
+  fr: 'Un commercial va vous contacter le plus tôt possible. Ila ba9i 3ndek chi question, sowelni hnaya w njawbek.',
+  ar: 'غادي يتصل بيك واحد من المستشارين ديالنا فأقرب وقت. إلا باقي عندك شي سؤال، سولني هنا ونجاوبك.',
+};
+
+const PAIEMENT = { cash: 'au comptant', credit: 'en crédit 0 %' };
+
+const siteRules = (s: SiteLead) => `# CLIENT DU SITE (passe avant les autres règles)
+Cette personne vient de remplir le formulaire de notre site, puis nous écrit ici. Nous avons déjà : ${[
+  s.nom && `nom "${s.nom}"`, s.modele && `modèle ${s.modele}`, s.ville && `ville "${s.ville}"`,
+  s.telephone && `téléphone ${s.telephone}`, s.paiement && `paiement ${PAIEMENT[s.paiement]}`,
+].filter(Boolean).join(', ') || 'rien'}. Mets ces informations dans la fiche et ne les redemande jamais. Ne demande pas quel modèle. Aucune question sur l'usage, le permis, le délai ou les photos.
+Langue : celle du client. Si sa réponse ne la montre pas ("cash", "crédit", "0"), continue dans la langue du premier message.
+- Premier message, s'il n'est pas encore parti : "${siteWelcome(s)}" Si le client a aussi posé une question, réponds-y d'abord.
+- Comptant : tout est confirmé, message de fin.
+- Crédit 0 % : il manque seulement la situation professionnelle. Applique les règles habituelles. Acceptée : message de fin. Refusée : ton message habituel de refus.
+- Message de fin, une seule fois : "Merci${siteName(s) && ` ${siteName(s)}`}. ${SITE_END.fr}" S'il écrit en lettres arabes : "شكرا${siteName(s) && ` ${siteName(s)}`}. ${SITE_END.ar}" Les photos de la moto partent toutes seules juste après : n'en parle pas.
+- Après le message de fin : réponds seulement à ses questions, en une ou deux phrases, sans poser d'autre question et sans répéter qu'un commercial va appeler. S'il change de paiement, suis la règle de ce paiement.
+- S'il pose une question alors que la situation ou le paiement manque encore : réponds-y, puis repose la question qui manque.`;
+
 interface Usage {
   input_tokens?: number;
   output_tokens?: number;
@@ -368,8 +439,21 @@ async function answer(phone: string) {
   const [cfg, messages] = await Promise.all([readConfig(), loadHistory(phone)]);
   if (messages[messages.length - 1]?.role !== 'user') throw new Error('Aucun message client à traiter.');
 
+  const site = messages.map((m) => (m.role === 'user' ? siteLead(m.content) : null)).filter(Boolean).pop() ?? null;
+  const notes = [site && siteRules(site), isHidden(phone) && !site?.telephone && HIDDEN_NUMBER].filter(Boolean).join('\n\n');
+  if (site && messages.length === 1 && SITE_ONLY.test(messages[0].content) && PHOTO_MODELS.some((m) => m === site.modele)) {
+    const content = siteWelcome(site);
+    const saved = await prisma.conversationMessage.create({
+      data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type: 'text', content },
+    });
+    const card = { ...parseReply('').card, ...site } as Card;
+    return {
+      silent: false as const, messageId: saved.id, reply: content, card, photos: [] as PhotoModel[],
+      status: leadStatus(card), closed: false, model: MODEL, usage: {} as Usage, costUsd: 0,
+    };
+  }
   const run = async () => {
-    const response = await ask(buildSystemPrompt(cfg), messages, isHidden(phone) ? HIDDEN_NUMBER : '');
+    const response = await ask(buildSystemPrompt(cfg), messages, notes);
     const block = response.content.find((b) => b.type === 'text');
     return { response, ...parseReply(block?.type === 'text' ? block.text : '') };
   };
@@ -378,6 +462,7 @@ async function answer(phone: string) {
   const { response, reply, card, photos } = result;
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
 
+  if (site) for (const k of ['nom', 'modele', 'ville', 'telephone', 'paiement'] as const) card[k] ??= site[k]; // the form already said it
   const status = leadStatus(card);
   // Captured = eligible (cash or accepted credit) AND it gave its name and city. Once
   // captured, the conversation is DONE: a commercial takes over and the agent goes silent.
@@ -385,7 +470,8 @@ async function answer(phone: string) {
   // With a hidden number, the client also has to give it: nobody could call him otherwise.
   const captured = (status === 'hot' || status === 'a_verifier') && !!card.nom && !!card.ville
     && (!isHidden(phone) || gavePhone(card));
-  const type = status === 'non_eligible' ? CLOSED : captured ? DONE : 'text';
+  // A website lead stays open: we told it to ask its questions here.
+  const type = status === 'non_eligible' ? CLOSED : captured && !site ? DONE : 'text';
   const saved = await prisma.conversationMessage.create({
     data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'assistant', type, content: reply },
   });

@@ -1,8 +1,9 @@
 // ── Bajaj agent on WhatsApp ───────────────────────────────────────────────────
-// Answers ONLY people who come from a Meta ad. Everyone else (existing clients,
-// friends, suppliers) gets nothing, is not stored and never reaches the model.
+// Answers ONLY people who come from a Meta ad, or from the website form (its ready-made
+// WhatsApp message). Everyone else (existing clients, friends, suppliers) gets nothing,
+// is not stored and never reaches the model.
 //
-// One marker row per ad lead (role 'system', type 'ad') holds what we know about it.
+// One marker row per lead (role 'system', type 'ad') holds what we know about it.
 // No marker = not our conversation.
 
 import { randomUUID } from 'node:crypto';
@@ -10,7 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { prisma } from '../lib/prisma.js';
 import { evolutionProvider } from '../whatsapp/evolutionProvider.js';
 import { transcribeAudioBase64 } from './transcription.js';
-import { BAJAJ_BUSINESS_ID, Card, LeadStatus, PhotoModel, chat, gavePhone, isHidden, readConfig, writeConfig } from './bajajAgent.js';
+import { BAJAJ_BUSINESS_ID, Card, LeadStatus, PHOTO_MODELS, PhotoModel, chat, gavePhone, isHidden, readConfig, siteLead, writeConfig } from './bajajAgent.js';
 
 // The number is linked with OrderFlow's own QR code, from an OrderFlow account whose
 // shop is called "Bajaj" or "Bajaj Maroc". The first such account to receive a message is
@@ -151,6 +152,8 @@ interface Lead {
   card: Card | null;
   status: LeadStatus;
   crm: 'none' | 'partial' | 'full';
+  site?: boolean; // filled the website form: already in the CRM
+  photos?: PhotoModel[]; // already sent
 }
 
 function plain(s: string): string {
@@ -265,16 +268,20 @@ async function handleMessage(data: Json): Promise<void> {
   if (mode === 'test' && !isTest) return;
 
   const ad = findAd(data) ?? (AD_TEXTS.includes(plain(text)) ? { id: null, title: null } : null);
-  if (!(await getLead(phone))) {
-    if (!ad && !isTest) return; // not from an ad or a post: stay silent
+  const site = !!siteLead(text);
+  const known = await getLead(phone);
+  if (known) {
+    if (site && !known.data.site) await saveLead(known.id, { ...known.data, site });
+  } else {
+    if (!ad && !site && !isTest) return; // not from an ad, a post or the website form: stay silent
     const lead: Lead = {
       adId: ad?.id ?? null, adTitle: ad?.title ?? null, name: str(data.pushName),
-      test: isTest, card: null, status: 'en_cours', crm: 'none',
+      test: isTest, card: null, status: 'en_cours', crm: 'none', site,
     };
     await prisma.conversationMessage.create({
       data: { businessId: BAJAJ_BUSINESS_ID, phone, role: 'system', type: 'ad', content: JSON.stringify(lead) },
     });
-    console.log(`[bajaj-live] new ad lead (${ad?.id ?? 'text match / test phone'})`);
+    console.log(site ? '[bajaj-live] new website lead' : `[bajaj-live] new ad lead (${ad?.id ?? 'text match / test phone'})`);
   }
 
   received.set(phone, (received.get(phone) ?? 0) + 1);
@@ -341,7 +348,15 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
 
   const lead = await getLead(phone);
   if (!lead) return;
-  const data: Lead = { ...lead.data, card: result.card, status: result.status };
+  const photos = [...(lead.data.photos ?? []), ...result.photos];
+  // A website lead just confirmed (cash, or credit accepted): photos of the bike it chose, unless it already got them.
+  const confirmed = (s: LeadStatus) => s === 'hot' || s === 'a_verifier';
+  if (lead.data.site && confirmed(result.status) && !confirmed(lead.data.status)) {
+    const chosen = PHOTO_MODELS.filter((m) => m === result.card.modele && !photos.includes(m));
+    if (chosen.length) await sendPhotos(phone, chosen);
+    photos.push(...chosen);
+  }
+  const data: Lead = { ...lead.data, card: result.card, status: result.status, photos };
   await saveLead(lead.id, data);
   if (qualified(phone, data) && data.crm !== 'full') await sendToCrm(phone, lead.id, data, true);
 }
@@ -425,8 +440,9 @@ export function crmRow(phone: string, d: Lead, complete: boolean) {
 // and city AND it is eligible (cash, or credit with an accepted situation). Incomplete
 // conversations and credit-refused leads are never pushed — they would only clutter the CRM.
 // When WhatsApp hides the number, the client must have given one too.
+// Website leads are already there: the form put them in.
 const qualified = (phone: string, d: Lead) =>
-  (d.status === 'hot' || d.status === 'a_verifier') && !!d.card?.nom && !!d.card?.ville
+  !d.site && (d.status === 'hot' || d.status === 'a_verifier') && !!d.card?.nom && !!d.card?.ville
   && (!isHidden(phone) || gavePhone(d.card));
 
 async function sendToCrm(phone: string, id: string, data: Lead, complete: boolean) {
