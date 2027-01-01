@@ -91,7 +91,11 @@ export const DEFAULT_BAJAJ_PROMPT = `Tu es l'assistant commercial de Bajaj Maroc
 - Hors sujet : reviens poliment aux motos.`;
 
 // Always appended, whatever the owner writes in the prompt: the CRM card depends on it.
-const CARD_RULES = `# FICHE INTERNE (obligatoire, invisible pour le client)
+const CARD_RULES = `# FORMAT (obligatoire)
+Le client reçoit TOUT ce que tu écris entre [[MESSAGE]] et [[FICHE]], mot pour mot. Commence donc toujours par [[MESSAGE]], suivi uniquement des phrases adressées au client.
+Jamais d'analyse, de traduction de son message ni d'explication de ton choix ("le client demande...", "je réponds en darija...", "une seule question"). Si tu dois noter quelque chose pour toi, écris-le AVANT [[MESSAGE]], en une ligne au maximum.
+
+# FICHE INTERNE (obligatoire, invisible pour le client)
 Après CHAQUE message, ajoute sur une nouvelle ligne [[FICHE]] suivi d'un JSON sur une seule ligne, avec exactement ces clés. Mets null tant que le client ne l'a pas dit lui-même. Ne devine rien.
 [[FICHE]]{"modele":null,"paiement":null,"situation":null,"permis":null,"delai":null,"nom":null,"ville":null,"telephone":null,"photos":null}
 - modele : "N125" | "N250" | "RS200" | "NS400Z"
@@ -149,10 +153,35 @@ function photosAsked(v: unknown): PhotoModel[] {
   return PHOTO_MODELS.filter((m) => v.toUpperCase().includes(m.replace('Z', '')));
 }
 
-/** Splits the visible reply from the internal card. The card never reaches the client. */
+// Sentences the model writes for itself. Each one is something a salesperson never tells a client.
+const NOTES = [
+  /(^|[^\p{L}])(le|la|ce|cette) cliente?(?!\p{L})/iu,
+  /(^|[^\p{L}])je (lui|réponds|fais de l'upsell|privilégie|ne devine|ne vais pas donner|prends ça comme|reste simple|repose la question|le demande d'abord|demande de reformuler|donne les (deux|trois) prix)(?!\p{L})/iu,
+  /upsell|lettres (latines|arabes)|darija latine?|une seule question|sans (re-?saluer|inventer de)|\[\[/iu,
+  /^["«“'][^"»”']{1,60}["»”'] (veut dire|semble|signifie|ressemble)/iu,
+  /^(il (demande|écrit|répond|veut) |le message est écrit|ça ressemble à|pas de liste|prix écrits)/iu,
+];
+
+/** Removes the model's notes to itself. They come before the real message, so everything up to
+ *  the last one goes. A reply without any note is returned exactly as it is. */
+export function stripNotes(text: string): string {
+  const parts = text.split(/((?<=[.!?;؟])\s+|\n+)/); // sentences at even places, spaces between them at odd places
+  const isNote = (s: string) => NOTES.some((re) => re.test(s.trim()));
+  const last = parts.reduce((at, s, i) => (i % 2 === 0 && isNote(s) ? i : at), -1);
+  if (last === -1) return text;
+  const after = parts.slice(last + 1).join('').trim();
+  if (after) return after;
+  // Nothing after the note: it was at the end, keep what was said before it.
+  return parts.filter((s, i) => i % 2 === 1 || !isNote(s)).join('').trim();
+}
+
+/** Splits the visible reply from the internal card. Neither the card nor a note reaches the client. */
 export function parseReply(raw: string): { reply: string; card: Card; photos: PhotoModel[] } {
   const at = raw.indexOf('[[FICHE]]');
-  const reply = (at === -1 ? raw : raw.slice(0, at)).trim();
+  const visible = at === -1 ? raw : raw.slice(0, at);
+  // What follows the last [[MESSAGE]] is for the client (a closing [[/MESSAGE]] is ignored).
+  const message = visible.replace(/\[+\/MESSAGE\]+/gi, '').split(/\[+MESSAGE\]+/i).pop() ?? '';
+  const reply = stripNotes(message.trim());
   const card = Object.fromEntries(CARD_KEYS.map((k) => [k, null])) as Card;
   let photos: PhotoModel[] = [];
   if (at !== -1) {
@@ -267,8 +296,9 @@ async function loadHistory(phone: string) {
     const role = m.role === 'assistant' ? 'assistant' : 'user';
     const last = out[out.length - 1];
     if (!last && role === 'assistant') continue;
-    if (last?.role === role) last.content += '\n' + m.content;
-    else out.push({ role, content: m.content });
+    const content = role === 'assistant' ? stripNotes(m.content) || m.content : m.content; // old notes would teach it to write new ones
+    if (last?.role === role) last.content += '\n' + content;
+    else out.push({ role, content });
   }
   return out;
 }
@@ -338,9 +368,14 @@ async function answer(phone: string) {
   const [cfg, messages] = await Promise.all([readConfig(), loadHistory(phone)]);
   if (messages[messages.length - 1]?.role !== 'user') throw new Error('Aucun message client à traiter.');
 
-  const response = await ask(buildSystemPrompt(cfg), messages, isHidden(phone) ? HIDDEN_NUMBER : '');
-  const block = response.content.find((b) => b.type === 'text');
-  const { reply, card, photos } = parseReply(block?.type === 'text' ? block.text : '');
+  const run = async () => {
+    const response = await ask(buildSystemPrompt(cfg), messages, isHidden(phone) ? HIDDEN_NUMBER : '');
+    const block = response.content.find((b) => b.type === 'text');
+    return { response, ...parseReply(block?.type === 'text' ? block.text : '') };
+  };
+  let result = await run();
+  if (!result.reply) result = await run(); // only a note, no message for the client: ask once more
+  const { response, reply, card, photos } = result;
   if (!reply) throw new Error("L'agent n'a pas donné de réponse. Réessaie.");
 
   const status = leadStatus(card);
