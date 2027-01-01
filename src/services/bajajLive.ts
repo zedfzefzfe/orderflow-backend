@@ -350,7 +350,8 @@ async function respond(phone: string, items: { text: string; audioKey?: Json; mi
   if (!lead) return;
   const photos = [...(lead.data.photos ?? []), ...result.photos];
   // A website lead just confirmed (cash, or credit accepted): photos of the bike it chose, unless it already got them.
-  if (lead.data.site && result.closed && result.status !== 'non_eligible') {
+  const confirmed = (s: LeadStatus) => s === 'hot' || s === 'a_verifier';
+  if (lead.data.site && confirmed(result.status) && !confirmed(lead.data.status)) {
     const chosen = PHOTO_MODELS.filter((m) => m === result.card.modele && !photos.includes(m));
     if (chosen.length) await sendPhotos(phone, chosen);
     photos.push(...chosen);
