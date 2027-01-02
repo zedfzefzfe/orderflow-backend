@@ -3,6 +3,7 @@ console.log('[BOOT] server.ts loaded — build version:', new Date().toISOString
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import path from 'path';
 import cron from 'node-cron';
 import webpush from 'web-push';
 import webhookRoutes from './routes/webhook.js';
@@ -39,6 +40,10 @@ app.use((req, _res, next) => {
   console.log(`[http] ${req.method} ${req.path}`);
   next();
 });
+
+// Static media (served from repo-root /public) — e.g. the closer's curtain
+// catalogue at /media/catalogue/*.jpg, which WhatsApp fetches by public URL.
+app.use('/media', express.static(path.resolve('public'), { maxAge: '7d' }));
 
 // Health check
 app.get('/health', (_req, res) => {
