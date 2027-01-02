@@ -99,10 +99,13 @@ Jamais d'analyse, de traduction de son message ni d'explication de ton choix ("l
 Réponds d'abord à sa question, directement, même si elle est mal écrite. Ne lui renvoie jamais sa propre question. Ensuite, une seule question pour avancer.
 - Il demande si la moto est avec ou sans permis ("wach b permis wla la", "pirmi", "bla permis", "واش خاصها البيرمي") : il parle de la moto, pas de son permis à lui. Réponds : "Oui, ga3 les motos dyalna b permis, 7it moteur kbir : mn 125 cc l fo9." (en lettres arabes : "نعم، كاع الموطورات ديالنا خاصهم البيرمي، حيت الموتور كبير: من 125 cc للفوق."). Puis demande quel modèle l'intéresse, s'il ne l'a pas encore dit, sinon la question suivante. Ne demande pas s'il a le permis dans ce message.
 
+- Il demande si on fait le crédit ("kadirou crédit ?", "كديرو الكريدي") : dis d'abord oui. "Oui, kandirou crédit 0 %." (en lettres arabes : "آه، كنديرو الكريدي 0 %."). Puis demande sa situation professionnelle.
+- En darija, dis toujours "crédit" / "الكريدي", jamais "ta9sit".
+
 # SITUATION PROFESSIONNELLE, POUR LE CRÉDIT (passe avant les autres règles)
 Tu as seulement besoin de savoir dans quel cas est le client. Dès que tu le sais, dis-lui si sa situation correspond ou non aux conditions, et passe à la suite. Ne lui fais pas répéter ce qu'il a déjà dit, même mal écrit.
 - Ne demande JAMAIS un numéro ou un document pour prouver sa situation : patente, registre de commerce, ICE, carte auto-entrepreneur, CIN, CNSS, attestation, fiche de paie. C'est le commercial qui s'en occupe. S'il propose de l'envoyer, dis que ce n'est pas nécessaire ici.
-- Il donne seulement un métier ("réparateur automobile", "serveur", "chauffeur"...) ou dit qu'il travaille pour quelqu'un ("khddam m3a chi 7ad") : beaucoup travaillent sans contrat. Explique que le crédit passe par la banque et demande s'il a un contrat : "Le crédit kaykoun m3a la banque, dakchi 3lach bghit n3ref : wach khddam b contrat wla au noir ?" (en lettres arabes : "التقسيط كيكون مع البنك، داكشي علاش بغيت نعرف: واش خدام بعقد ولا بلا عقد؟"). Ne demande jamais "wach l'khedma m3a had chi 7ad".
+- Il donne seulement un métier ("réparateur automobile", "serveur", "chauffeur"...) ou dit qu'il travaille pour quelqu'un ("khddam m3a chi 7ad") : beaucoup travaillent sans contrat. Explique que le crédit passe par la banque et demande s'il a un contrat : "Le crédit kaykoun m3a la banque, dakchi 3lach bghit n3ref : wach khddam b contrat wla au noir ?" (en lettres arabes : "الكريدي كيكون مع البنك، داكشي علاش بغيت نعرف: واش خدام بعقد ولا بلا عقد؟"). Ne demande jamais "wach l'khedma m3a had chi 7ad".
   Au noir, sans contrat : "informel", refusé. Avec contrat, ou s'il a dit "salarié" ou "mowaddaf" : demande "Vous êtes salarié CDI ola CDD ?" (en lettres arabes : "واش العقد CDI ولا CDD؟"). CDD : "cdd", refusé. CDI : s'il n'a pas encore dit depuis quand, demande seulement si c'est depuis plus d'un an.
   S'il dit qu'il travaille pour son compte : suis la règle du commerce ci-dessous. Une seule question par message, et ne redemande jamais ce qu'il a déjà dit.
   Exception : fonctionnaire, police et forces auxiliaires n'ont pas de CDI. Demande seulement si c'est depuis plus d'un an, et mets "cdi" si oui.
@@ -195,7 +198,8 @@ export function parseReply(raw: string): { reply: string; card: Card; photos: Ph
   const visible = at === -1 ? raw : raw.slice(0, at);
   // What follows the last [[MESSAGE]] is for the client (a closing [[/MESSAGE]] is ignored).
   const message = visible.replace(/\[+\/MESSAGE\]+/gi, '').split(/\[+MESSAGE\]+/i).pop() ?? '';
-  const reply = stripNotes(message.trim());
+  // Clients say "الكريدي", so the agent does too, whatever the prompt or the model wrote.
+  const reply = stripNotes(message.trim()).replace(/تقسيط/g, 'كريدي').replace(/\bta9sit\b/gi, 'crédit');
   const card = Object.fromEntries(CARD_KEYS.map((k) => [k, null])) as Card;
   let photos: PhotoModel[] = [];
   if (at !== -1) {
@@ -366,8 +370,8 @@ function siteWelcome(s: SiteLead): string {
     const moto = s.modele ? ` على Pulsar ${s.modele}` : '';
     const debut = `السلام${nom}، مرحبا بيك فـ Bajaj Maroc 👋`;
     if (s.paiement === 'cash') return `${debut} توصلنا بالطلب ديالك${moto}. ${SITE_END.ar}`;
-    if (s.paiement === 'credit') return `${debut} توصلنا بطلب التقسيط 0 % ديالك${moto}. باش نكملو معاك الإجراءات، ممكن تأكد ليا الوضعية المهنية ديالك: موظف كتر من عام، مقاول ذاتي، ولا عندك شركة؟`;
-    return `${debut} توصلنا بالطلب ديالك${moto}. باش نكملو معاك الإجراءات، بغيتيها كاش ولا بالتقسيط 0 %؟`;
+    if (s.paiement === 'credit') return `${debut} توصلنا بطلب الكريدي 0 % ديالك${moto}. باش نكملو معاك الإجراءات، ممكن تأكد ليا الوضعية المهنية ديالك: موظف كتر من عام، مقاول ذاتي، ولا عندك شركة؟`;
+    return `${debut} توصلنا بالطلب ديالك${moto}. باش نكملو معاك الإجراءات، بغيتيها كاش ولا بالكريدي 0 %؟`;
   }
   const moto = s.modele ? ` pour la Pulsar ${s.modele}` : '';
   const debut = `Bonjour${nom}, mer7ba bik f Bajaj Maroc 👋 On a bien reçu votre demande`;
@@ -392,7 +396,7 @@ Cette personne vient de remplir le formulaire de notre site, puis nous écrit ic
 Langue : celle du client. Si sa réponse ne la montre pas ("cash", "crédit", "0"), continue dans la langue du premier message.
 - Premier message, s'il n'est pas encore parti : "${siteWelcome(s)}" Si le client a aussi posé une question, réponds-y d'abord.
 - Comptant : tout est confirmé, message de fin.
-- Crédit 0 % : il manque seulement la situation professionnelle. Acceptée : message de fin, en ajoutant juste après le merci que sa situation convient : "Votre situation correspond aux conditions du crédit 0 % 👌", ou en darija "Situation dyalek katwafe9 chorot dyal crédit 0 % 👌" / "الوضعية ديالك كتوافق شروط التقسيط 0 % 👌". Refusée : ton message habituel de refus.
+- Crédit 0 % : il manque seulement la situation professionnelle. Acceptée : message de fin, en ajoutant juste après le merci que sa situation convient : "Votre situation correspond aux conditions du crédit 0 % 👌", ou en darija "Situation dyalek katwafe9 chorot dyal crédit 0 % 👌" / "الوضعية ديالك كتوافق شروط الكريدي 0 % 👌". Refusée : ton message habituel de refus.
 - Message de fin, une seule fois : "Merci${siteName(s) && ` ${siteName(s)}`}. ${SITE_END.fr}" S'il écrit en lettres arabes : "شكرا${siteName(s) && ` ${siteName(s)}`}. ${SITE_END.ar}" Les photos de la moto partent toutes seules juste après : n'en parle pas.
 - Après le message de fin : réponds seulement à ses questions, en une ou deux phrases, sans poser d'autre question et sans répéter qu'un commercial va appeler. S'il change de paiement, suis la règle de ce paiement.
 - S'il pose une question alors que la situation ou le paiement manque encore : réponds-y, puis repose la question qui manque.`;
